@@ -178,6 +178,30 @@ int RunRenderBmpMode(const std::filesystem::path& input_path, const std::filesys
     return WriteBgraBmp(output_path, width, height, bgra) ? 0 : 12;
 }
 
+int RunDumpTreeMode(const std::filesystem::path& input_path, const std::filesystem::path& output_path) {
+    CadMesh mesh;
+    std::string error;
+    if (LoadAnyCadFile(input_path, mesh, error) != WorkerStatus::Ok) {
+        return 10;
+    }
+    std::ofstream out(output_path, std::ios::binary);
+    if (!out) return 12;
+    for (size_t i = 0; i < mesh.tree_nodes.size(); ++i) {
+        const auto& n = mesh.tree_nodes[i];
+        int depth = 0;
+        int32_t p = n.parent_index;
+        while (p >= 0 && static_cast<size_t>(p) < mesh.tree_nodes.size() && depth < 32) {
+            ++depth;
+            p = mesh.tree_nodes[p].parent_index;
+        }
+        for (int d = 0; d < depth; ++d) out << "  ";
+        out << "- " << n.name;
+        if (n.part_index >= 0) out << " [part=" << n.part_index << "]";
+        out << "\n";
+    }
+    return 0;
+}
+
 int RunViewerMode(const std::filesystem::path& input_path) {
     CadMesh mesh;
     std::string error;
@@ -221,7 +245,8 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
 
     for (int i = 1; i < argc; ++i) {
         const std::wstring arg = argv[i];
-        if (arg == L"--render" || arg == L"--render-bmp" || arg == L"--viewer" || arg == L"--generate-samples") {
+        if (arg == L"--render" || arg == L"--render-bmp" || arg == L"--viewer" ||
+            arg == L"--generate-samples" || arg == L"--dump-tree") {
             mode = arg;
         } else if (arg == L"--input" && i + 1 < argc) {
             input_path = argv[++i];
@@ -251,6 +276,9 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     }
     if (mode == L"--render-bmp" && !output_path.empty()) {
         return RunRenderBmpMode(input_path, output_path, width, height, explode_factor);
+    }
+    if (mode == L"--dump-tree" && !output_path.empty()) {
+        return RunDumpTreeMode(input_path, output_path);
     }
     if (mode == L"--viewer") {
         return RunViewerMode(input_path);

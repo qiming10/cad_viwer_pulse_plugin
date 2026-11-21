@@ -1,3 +1,10 @@
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 #include "worker/loaders/occt_loader.h"
 
 #if defined(PULSE_CAD_HAS_OCCT) && PULSE_CAD_HAS_OCCT
@@ -18,15 +25,18 @@
 #include <IGESControl_Controller.hxx>
 #include <IGESControl_Reader.hxx>
 #include <IGESControl_Writer.hxx>
+#include <Interface_Static.hxx>
 #include <Poly_Polygon3D.hxx>
 #include <Poly_PolygonOnTriangulation.hxx>
 #include <Poly_Triangulation.hxx>
 #include <Quantity_ColorRGBA.hxx>
+#include <Resource_FormatType.hxx>
 #include <STEPCAFControl_Reader.hxx>
 #include <STEPCAFControl_Writer.hxx>
 #include <STEPControl_Reader.hxx>
 #include <STEPControl_Writer.hxx>
 #include <Standard_Failure.hxx>
+#include <StepData_StepModel.hxx>
 #include <TCollection_ExtendedString.hxx>
 #include <TDF_Label.hxx>
 #include <TDF_LabelSequence.hxx>
@@ -52,6 +62,8 @@
 #include <algorithm>
 #include <cmath>
 #include <fstream>
+#include <iterator>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -66,7 +78,86 @@ std::string PathToUtf8String(const std::filesystem::path& path) {
     return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
 }
 
+bool IsStrictUtf8(const uint8_t* data, size_t size, bool& has_non_ascii) noexcept {
+    has_non_ascii = false;
+    size_t i = 0;
+    while (i < size) {
+        const uint8_t c = data[i];
+        if (c < 0x80u) {
+            ++i;
+            continue;
+        }
+        has_non_ascii = true;
+        if ((c & 0xE0u) == 0xC0u) {
+            if (i + 1u >= size || c < 0xC2u || (data[i + 1u] & 0xC0u) != 0x80u) return false;
+            i += 2u;
+        } else if ((c & 0xF0u) == 0xE0u) {
+            if (i + 2u >= size) return false;
+            const uint8_t c1 = data[i + 1u], c2 = data[i + 2u];
+            if ((c1 & 0xC0u) != 0x80u || (c2 & 0xC0u) != 0x80u) return false;
+            if (c == 0xE0u && c1 < 0xA0u) return false; // overlong
+            if (c == 0xEDu && c1 >= 0xA0u) return false; // surrogate
+            i += 3u;
+        } else if ((c & 0xF8u) == 0xF0u) {
+            if (i + 3u >= size) return false;
+            const uint8_t c1 = data[i + 1u], c2 = data[i + 2u], c3 = data[i + 3u];
+            if ((c1 & 0xC0u) != 0x80u || (c2 & 0xC0u) != 0x80u || (c3 & 0xC0u) != 0x80u) return false;
+            if (c == 0xF0u && c1 < 0x90u) return false;
+            if (c > 0xF4u || (c == 0xF4u && c1 > 0x8Fu)) return false;
+            i += 4u;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+#ifdef _WIN32
+std::string DecodeCodePageToUtf8(const std::string& raw, UINT codepage) {
+    const DWORD flags = (codepage == CP_UTF8) ? MB_ERR_INVALID_CHARS : 0;
+    const int wlen = MultiByteToWideChar(codepage, flags, raw.data(), static_cast<int>(raw.size()), nullptr, 0);
+    if (wlen <= 0) return {};
+    std::wstring wide(static_cast<size_t>(wlen), L'\0');
+    MultiByteToWideChar(codepage, flags, raw.data(), static_cast<int>(raw.size()), wide.data(), wlen);
+    const int ulen = WideCharToMultiByte(CP_UTF8, 0, wide.data(), wlen, nullptr, 0, nullptr, nullptr);
+    if (ulen <= 0) return {};
+    std::string utf8(static_cast<size_t>(ulen), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, wide.data(), wlen, utf8.data(), ulen, nullptr, nullptr);
+    return utf8;
+}
+#endif
+
 std::string ExtendedToUtf8(const TCollection_ExtendedString& ext) {
+    const Standard_Integer nchars = ext.Length();
+    if (nchars <= 0) return {};
+
+#ifdef _WIN32
+    // Fallback for legacy IGES/STEP readers that widen raw 8-bit GBK/UTF-8 bytes as ISO-8859-1.
+    bool all_latin1 = true;
+    bool has_high_byte = false;
+    std::string raw_bytes;
+    raw_bytes.reserve(static_cast<size_t>(nchars));
+    for (Standard_Integer i = 1; i <= nchars; ++i) {
+        const Standard_ExtCharacter ch = ext.Value(i);
+        if (ch > 0x00FFu) {
+            all_latin1 = false;
+            break;
+        }
+        if (ch >= 0x0080u) has_high_byte = true;
+        raw_bytes.push_back(static_cast<char>(ch & 0xFFu));
+    }
+    if (all_latin1 && has_high_byte) {
+        bool dummy = false;
+        if (IsStrictUtf8(reinterpret_cast<const uint8_t*>(raw_bytes.data()), raw_bytes.size(), dummy)) {
+            return raw_bytes;
+        }
+        std::string gbk_utf8 = DecodeCodePageToUtf8(raw_bytes, 936u); // GBK / CP936
+        if (!gbk_utf8.empty()) {
+            return gbk_utf8;
+        }
+    }
+#endif
+
     const Standard_Integer len = ext.LengthOfCString();
     if (len <= 0) return {};
     std::string out(static_cast<size_t>(len) + 1u, '\0');
@@ -523,6 +614,34 @@ WorkerStatus LoadOcctFile(const std::filesystem::path& path, OcctFormat format, 
 
         if (format == OcctFormat::Step) {
             out_mesh.format = "STEP";
+            Interface_Static::SetCVal("read.step.codepage", "UTF8");
+
+            std::ifstream file_in(path, std::ios::binary);
+            if (!file_in) {
+                error = "Failed to open STEP file.";
+                return WorkerStatus::LoadFailed;
+            }
+            std::string raw_bytes((std::istreambuf_iterator<char>(file_in)), std::istreambuf_iterator<char>());
+            if (raw_bytes.empty()) {
+                error = "STEP file is empty.";
+                return WorkerStatus::LoadFailed;
+            }
+
+#ifdef _WIN32
+            // Many Chinese CAD tools (SolidWorks/UG/Creo/CATIA on Chinese Windows) write raw GBK/GB18030
+            // bytes inside STEP string literals. Transcoding non-UTF-8 STEP text from CP936 (GBK) to UTF-8
+            // before OCCT lexes the stream prevents both OCCT's incomplete GBK table bugs and 0x5C trail-byte escapes.
+            bool has_non_ascii = false;
+            const bool valid_utf8 = IsStrictUtf8(
+                reinterpret_cast<const uint8_t*>(raw_bytes.data()), raw_bytes.size(), has_non_ascii);
+            if (has_non_ascii && !valid_utf8) {
+                std::string transcoded = DecodeCodePageToUtf8(raw_bytes, 936u);
+                if (!transcoded.empty()) {
+                    raw_bytes = std::move(transcoded);
+                }
+            }
+#endif
+
             Handle(TDocStd_Document) doc;
             Handle(XCAFApp_Application) app = XCAFApp_Application::GetApplication();
             app->NewDocument("MDTV-XCAF", doc);
@@ -532,24 +651,24 @@ WorkerStatus LoadOcctFile(const std::filesystem::path& path, OcctFormat format, 
             caf_reader.SetNameMode(Standard_True);
             caf_reader.SetLayerMode(Standard_False);
 
-            std::ifstream stream(path, std::ios::binary);
-            if (!stream) {
-                error = "Failed to open STEP file.";
-                return WorkerStatus::LoadFailed;
-            }
-            if (caf_reader.ReadStream(file_stem.c_str(), stream) == IFSelect_RetDone && caf_reader.Transfer(doc)) {
-                ExtractXcafDocument(doc, file_stem, out_mesh);
-                if (!out_mesh.Empty()) {
-                    return WorkerStatus::Ok;
+            std::istringstream stream(raw_bytes, std::ios::binary);
+            if (caf_reader.ReadStream(file_stem.c_str(), stream) == IFSelect_RetDone) {
+                if (Handle(StepData_StepModel) sm = caf_reader.ChangeReader().StepModel(); !sm.IsNull()) {
+                    sm->SetSourceCodePage(Resource_FormatType_UTF8);
+                }
+                if (caf_reader.Transfer(doc)) {
+                    ExtractXcafDocument(doc, file_stem, out_mesh);
+                    if (!out_mesh.Empty()) {
+                        return WorkerStatus::Ok;
+                    }
                 }
             }
 
             out_mesh = {};
             out_mesh.format = "STEP";
-            stream.clear();
-            stream.seekg(0, std::ios::beg);
+            std::istringstream fallback_stream(raw_bytes, std::ios::binary);
             STEPControl_Reader reader;
-            if (reader.ReadStream(file_stem.c_str(), stream) != IFSelect_RetDone) {
+            if (reader.ReadStream(file_stem.c_str(), fallback_stream) != IFSelect_RetDone) {
                 error = "Failed to parse STEP file.";
                 return WorkerStatus::LoadFailed;
             }

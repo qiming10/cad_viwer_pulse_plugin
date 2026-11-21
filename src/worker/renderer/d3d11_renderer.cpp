@@ -31,6 +31,7 @@ using DirectX::XMVECTOR;
 using Microsoft::WRL::ComPtr;
 
 constexpr UINT_PTR kAnimTimerId = 1;
+constexpr UINT_PTR kCamTimerId = 2;
 
 enum ControlId : int {
     kBtnTree = 100,
@@ -206,6 +207,68 @@ float4 PSMain(VSOut i) : SV_TARGET {
     return i.color;
 }
 )";
+
+constexpr const char* kCubeShaderSrc = R"(
+cbuffer CubeCB : register(b0) {
+    float4x4 mvp;
+    float4 tint;
+};
+
+Texture2D faceTex : register(t0);
+SamplerState faceSampler : register(s0);
+
+struct VSIn {
+    float3 pos : POSITION;
+    float3 norm : NORMAL;
+    float2 uv : TEXCOORD0;
+};
+
+struct VSOut {
+    float4 pos : SV_POSITION;
+    float3 norm : TEXCOORD0;
+    float2 uv : TEXCOORD1;
+};
+
+VSOut VSMain(VSIn v) {
+    VSOut o;
+    o.pos = mul(float4(v.pos, 1.0), mvp);
+    o.norm = v.norm;
+    o.uv = v.uv;
+    return o;
+}
+
+float4 PSMain(VSOut i) : SV_TARGET {
+    float4 tex = faceTex.Sample(faceSampler, i.uv);
+    float3 n = normalize(i.norm);
+    float shade = 0.86 + 0.14 * saturate(n.z * 0.65 + n.x * 0.25 - n.y * 0.25 + 0.35);
+    float3 col = tex.rgb * shade;
+    col = lerp(col, tint.rgb, tint.a);
+    return float4(saturate(col), 1.0);
+}
+)";
+
+struct CubeVertex {
+    float px, py, pz;
+    float nx, ny, nz;
+    float u, v;
+};
+
+struct alignas(16) CubeConstants {
+    XMFLOAT4X4 mvp;
+    XMFLOAT4 tint;
+};
+
+struct NavCubeResources {
+    ComPtr<ID3D11VertexShader> vs;
+    ComPtr<ID3D11PixelShader> ps;
+    ComPtr<ID3D11InputLayout> layout;
+    ComPtr<ID3D11Buffer> cb;
+    ComPtr<ID3D11Buffer> vb;       // 6 faces * 6 vertices = 36
+    ComPtr<ID3D11Buffer> triad_vb; // 3 axis lines = 6 EdgeVertex
+    ComPtr<ID3D11SamplerState> sampler;
+    ComPtr<ID3D11ShaderResourceView> face_srvs[6];
+    bool ready = false;
+};
 
 struct alignas(16) SceneConstants {
     XMFLOAT4X4 mvp;
@@ -673,8 +736,389 @@ void DrawFrame(
     }
 }
 
+bool CreateCubeFaceTexture(
+    ID3D11Device* device,
+    const wchar_t* title,
+    const wchar_t* subtitle,
+    COLORREF accent_col,
+    ComPtr<ID3D11ShaderResourceView>& out_srv) {
+    constexpr int kTexSize = 256;
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = kTexSize;
+    bmi.bmiHeader.biHeight = -kTexSize; // Top-down BGRA
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    void* bits = nullptr;
+    HDC mem_dc = CreateCompatibleDC(nullptr);
+    HBITMAP bmp = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!mem_dc || !bmp || !bits) {
+        if (bmp) DeleteObject(bmp);
+        if (mem_dc) DeleteDC(mem_dc);
+        return false;
+    }
+
+    HGDIOBJ old_bmp = SelectObject(mem_dc, bmp);
+    RECT full{0, 0, kTexSize, kTexSize};
+    HBRUSH bg_br = CreateSolidBrush(RGB(246, 249, 253));
+    FillRect(mem_dc, &full, bg_br);
+    DeleteObject(bg_br);
+
+    // Subtle crisp inner frame border
+    HPEN border_pen = CreatePen(PS_SOLID, 6, RGB(166, 180, 198));
+    HBRUSH card_br = CreateSolidBrush(RGB(252, 253, 255));
+    HGDIOBJ old_pen = SelectObject(mem_dc, border_pen);
+    HGDIOBJ old_br = SelectObject(mem_dc, card_br);
+    RoundRect(mem_dc, 6, 6, kTexSize - 6, kTexSize - 6, 22, 22);
+    SelectObject(mem_dc, old_pen);
+    SelectObject(mem_dc, old_br);
+    DeleteObject(border_pen);
+    DeleteObject(card_br);
+
+    // Subtle top accent strip
+    RECT accent_rc{28, 16, kTexSize - 28, 24};
+    HBRUSH acc_br = CreateSolidBrush(accent_col);
+    FillRect(mem_dc, &accent_rc, acc_br);
+    DeleteObject(acc_br);
+
+    SetBkMode(mem_dc, TRANSPARENT);
+    HFONT title_font = CreateFontW(-94, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+        DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
+    HFONT sub_font = CreateFontW(-44, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+        DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+
+    HGDIOBJ old_font = SelectObject(mem_dc, title_font);
+    SetTextColor(mem_dc, RGB(26, 36, 52));
+    RECT r_title{0, 38, kTexSize, 164};
+    DrawTextW(mem_dc, title, -1, &r_title, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+    SelectObject(mem_dc, sub_font);
+    SetTextColor(mem_dc, accent_col);
+    RECT r_sub{0, 164, kTexSize, 228};
+    DrawTextW(mem_dc, subtitle, -1, &r_sub, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+    SelectObject(mem_dc, old_font);
+    DeleteObject(title_font);
+    DeleteObject(sub_font);
+    GdiFlush();
+
+    // Force opaque alpha channel
+    auto* px = static_cast<uint8_t*>(bits);
+    for (int i = 0; i < kTexSize * kTexSize; ++i) {
+        px[i * 4 + 3] = 255u;
+    }
+
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = kTexSize;
+    td.Height = kTexSize;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_IMMUTABLE;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    D3D11_SUBRESOURCE_DATA init{bits, kTexSize * 4u, 0};
+
+    ComPtr<ID3D11Texture2D> tex;
+    const bool ok = SUCCEEDED(device->CreateTexture2D(&td, &init, &tex)) &&
+                    SUCCEEDED(device->CreateShaderResourceView(tex.Get(), nullptr, &out_srv));
+
+    SelectObject(mem_dc, old_bmp);
+    DeleteObject(bmp);
+    DeleteDC(mem_dc);
+    return ok;
+}
+
+bool InitNavCube(ID3D11Device* device, NavCubeResources& cube) {
+    ComPtr<ID3DBlob> vs_blob, ps_blob;
+    std::string err;
+    if (!CompileShader(kCubeShaderSrc, "VSMain", "vs_4_0", vs_blob, err) ||
+        !CompileShader(kCubeShaderSrc, "PSMain", "ps_4_0", ps_blob, err)) {
+        return false;
+    }
+    if (FAILED(device->CreateVertexShader(vs_blob->GetBufferPointer(), vs_blob->GetBufferSize(), nullptr, &cube.vs)) ||
+        FAILED(device->CreatePixelShader(ps_blob->GetBufferPointer(), ps_blob->GetBufferSize(), nullptr, &cube.ps))) {
+        return false;
+    }
+
+    const D3D11_INPUT_ELEMENT_DESC elems[] = {
+        {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, offsetof(CubeVertex, px), D3D11_INPUT_PER_VERTEX_DATA, 0},
+        {"NORMAL",   0, DXGI_FORMAT_R32G32B32_FLOAT, 0, offsetof(CubeVertex, nx), D3D11_INPUT_PER_VERTEX_DATA, 0},
+        {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT,    0, offsetof(CubeVertex, u),  D3D11_INPUT_PER_VERTEX_DATA, 0},
+    };
+    if (FAILED(device->CreateInputLayout(elems, static_cast<UINT>(std::size(elems)),
+            vs_blob->GetBufferPointer(), vs_blob->GetBufferSize(), &cube.layout))) {
+        return false;
+    }
+
+    D3D11_BUFFER_DESC cbd{};
+    cbd.ByteWidth = sizeof(CubeConstants);
+    cbd.Usage = D3D11_USAGE_DYNAMIC;
+    cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    if (FAILED(device->CreateBuffer(&cbd, nullptr, &cube.cb))) return false;
+
+    D3D11_SAMPLER_DESC sd{};
+    sd.Filter = D3D11_FILTER_ANISOTROPIC;
+    sd.MaxAnisotropy = 8;
+    sd.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sd.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+    if (FAILED(device->CreateSamplerState(&sd, &cube.sampler))) return false;
+
+    // 6 faces: 0:+Z(上 XY), 1:-Z(下 -XY), 2:-Y(前 XZ), 3:+Y(后 -XZ), 4:+X(右 YZ), 5:-X(左 -YZ)
+    struct FaceSpec { const wchar_t* title; const wchar_t* sub; COLORREF col; };
+    const FaceSpec specs[6] = {
+        {L"上", L"XY",  RGB(37, 99, 235)},
+        {L"下", L"-XY", RGB(37, 99, 235)},
+        {L"前", L"XZ",  RGB(22, 163, 74)},
+        {L"后", L"-XZ", RGB(22, 163, 74)},
+        {L"右", L"YZ",  RGB(220, 38, 38)},
+        {L"左", L"-YZ", RGB(220, 38, 38)},
+    };
+    for (int i = 0; i < 6; ++i) {
+        if (!CreateCubeFaceTexture(device, specs[i].title, specs[i].sub, specs[i].col, cube.face_srvs[i])) {
+            return false;
+        }
+    }
+
+    std::vector<CubeVertex> verts;
+    verts.reserve(36);
+    auto push_face = [&](XMFLOAT3 tl, XMFLOAT3 tr, XMFLOAT3 br, XMFLOAT3 bl, XMFLOAT3 n) {
+        verts.push_back({tl.x, tl.y, tl.z, n.x, n.y, n.z, 0.0f, 0.0f});
+        verts.push_back({tr.x, tr.y, tr.z, n.x, n.y, n.z, 1.0f, 0.0f});
+        verts.push_back({br.x, br.y, br.z, n.x, n.y, n.z, 1.0f, 1.0f});
+        verts.push_back({tl.x, tl.y, tl.z, n.x, n.y, n.z, 0.0f, 0.0f});
+        verts.push_back({br.x, br.y, br.z, n.x, n.y, n.z, 1.0f, 1.0f});
+        verts.push_back({bl.x, bl.y, bl.z, n.x, n.y, n.z, 0.0f, 1.0f});
+    };
+    // 0: +Z (Top / XY)
+    push_face({-1,  1,  1}, { 1,  1,  1}, { 1, -1,  1}, {-1, -1,  1}, {0, 0,  1});
+    // 1: -Z (Bottom / -XY)
+    push_face({-1, -1, -1}, { 1, -1, -1}, { 1,  1, -1}, {-1,  1, -1}, {0, 0, -1});
+    // 2: -Y (Front / XZ)
+    push_face({-1, -1,  1}, { 1, -1,  1}, { 1, -1, -1}, {-1, -1, -1}, {0, -1, 0});
+    // 3: +Y (Back / -XZ)
+    push_face({ 1,  1,  1}, {-1,  1,  1}, {-1,  1, -1}, { 1,  1, -1}, {0,  1, 0});
+    // 4: +X (Right / YZ)
+    push_face({ 1, -1,  1}, { 1,  1,  1}, { 1,  1, -1}, { 1, -1, -1}, { 1, 0, 0});
+    // 5: -X (Left / -YZ)
+    push_face({-1,  1,  1}, {-1, -1,  1}, {-1, -1, -1}, {-1,  1, -1}, {-1, 0, 0});
+
+    D3D11_BUFFER_DESC vbd{};
+    vbd.ByteWidth = static_cast<UINT>(verts.size() * sizeof(CubeVertex));
+    vbd.Usage = D3D11_USAGE_IMMUTABLE;
+    vbd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+    D3D11_SUBRESOURCE_DATA vinit{verts.data(), 0, 0};
+    if (FAILED(device->CreateBuffer(&vbd, &vinit, &cube.vb))) return false;
+
+    // RGB XYZ Axis triad anchored cleanly at (-1.18, -1.18, -1.18)
+    constexpr float o = -1.18f;
+    constexpr float L = 1.45f;
+    const EdgeVertex triad[6] = {
+        {o, o, o, 0.90f, 0.22f, 0.22f, 1.0f}, {o + L, o, o, 0.90f, 0.22f, 0.22f, 1.0f}, // +X Red
+        {o, o, o, 0.14f, 0.72f, 0.34f, 1.0f}, {o, o + L, o, 0.14f, 0.72f, 0.34f, 1.0f}, // +Y Green
+        {o, o, o, 0.18f, 0.45f, 0.95f, 1.0f}, {o, o, o + L, 0.18f, 0.45f, 0.95f, 1.0f}, // +Z Blue
+    };
+    D3D11_BUFFER_DESC tbd{};
+    tbd.ByteWidth = sizeof(triad);
+    tbd.Usage = D3D11_USAGE_IMMUTABLE;
+    tbd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+    D3D11_SUBRESOURCE_DATA tinit{triad, 0, 0};
+    device->CreateBuffer(&tbd, &tinit, &cube.triad_vb);
+
+    cube.ready = true;
+    return true;
+}
+
+XMMATRIX BuildNavCubeViewProj(const OrbitCamera& camera) noexcept {
+    using namespace DirectX;
+    const float cp = std::cos(camera.pitch);
+    const float sp = std::sin(camera.pitch);
+    const float cy = std::cos(camera.yaw);
+    const float sy = std::sin(camera.yaw);
+    constexpr float kCubeCamDist = 5.4f;
+    const XMVECTOR eye = XMVectorSet(kCubeCamDist * cp * cy, kCubeCamDist * cp * sy, kCubeCamDist * sp, 0.0f);
+    const XMVECTOR tgt = XMVectorZero();
+    const XMVECTOR up = XMVectorSet(0.0f, 0.0f, 1.0f, 0.0f);
+    const XMMATRIX view = XMMatrixLookAtRH(eye, tgt, up);
+    const XMMATRIX proj = XMMatrixPerspectiveFovRH(XMConvertToRadians(35.0f), 1.0f, 0.5f, 20.0f);
+    return view * proj;
+}
+
+void DrawNavCube(
+    D3DResources& r,
+    NavCubeResources& cube,
+    ID3D11RenderTargetView* rtv,
+    ID3D11DepthStencilView* dsv,
+    int cube_x,
+    int cube_y,
+    int cube_size,
+    const OrbitCamera& camera,
+    int hovered_face) {
+    if (!cube.ready || cube_size < 32) return;
+    using namespace DirectX;
+
+    // Clear depth only (safe because main CAD model is already drawn) so cube renders cleanly on top.
+    r.ctx->ClearDepthStencilView(dsv, D3D11_CLEAR_DEPTH, 1.0f, 0);
+
+    D3D11_VIEWPORT vp{};
+    vp.TopLeftX = static_cast<float>(cube_x);
+    vp.TopLeftY = static_cast<float>(cube_y);
+    vp.Width = static_cast<float>(cube_size);
+    vp.Height = static_cast<float>(cube_size);
+    vp.MinDepth = 0.0f;
+    vp.MaxDepth = 1.0f;
+    r.ctx->RSSetViewports(1, &vp);
+    r.ctx->OMSetRenderTargets(1, &rtv, dsv);
+    r.ctx->OMSetDepthStencilState(r.ds_enabled.Get(), 0);
+    r.ctx->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFFu);
+    r.ctx->RSSetState(r.rs_lines_msaa.Get());
+
+    const XMMATRIX mvp = BuildNavCubeViewProj(camera);
+    const UINT stride = sizeof(CubeVertex);
+    const UINT offset = 0;
+    ID3D11Buffer* vb = cube.vb.Get();
+    r.ctx->IASetInputLayout(cube.layout.Get());
+    r.ctx->IASetVertexBuffers(0, 1, &vb, &stride, &offset);
+    r.ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    r.ctx->VSSetShader(cube.vs.Get(), nullptr, 0);
+    r.ctx->PSSetShader(cube.ps.Get(), nullptr, 0);
+    ID3D11Buffer* cb = cube.cb.Get();
+    r.ctx->VSSetConstantBuffers(0, 1, &cb);
+    r.ctx->PSSetConstantBuffers(0, 1, &cb);
+    ID3D11SamplerState* smp = cube.sampler.Get();
+    r.ctx->PSSetSamplers(0, 1, &smp);
+
+    for (int f = 0; f < 6; ++f) {
+        CubeConstants cc{};
+        XMStoreFloat4x4(&cc.mvp, XMMatrixTranspose(mvp));
+        cc.tint = (f == hovered_face) ? XMFLOAT4{0.23f, 0.51f, 0.96f, 0.34f} : XMFLOAT4{0, 0, 0, 0};
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (SUCCEEDED(r.ctx->Map(cube.cb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+            std::memcpy(mapped.pData, &cc, sizeof(cc));
+            r.ctx->Unmap(cube.cb.Get(), 0);
+        }
+        ID3D11ShaderResourceView* srv = cube.face_srvs[f].Get();
+        r.ctx->PSSetShaderResources(0, 1, &srv);
+        r.ctx->Draw(6, static_cast<UINT>(f * 6));
+    }
+
+    // Draw RGB XYZ axis triad beside cube corner
+    if (cube.triad_vb) {
+        CameraFrame dummy{};
+        dummy.view_proj = mvp;
+        UploadPartConstants(r, dummy, XMMatrixIdentity(), 0.0f, {0, 0, 0, 0});
+        ID3D11Buffer* scb = r.scene_cb.Get();
+        r.ctx->VSSetConstantBuffers(0, 1, &scb);
+        r.ctx->PSSetConstantBuffers(0, 1, &scb);
+        r.ctx->IASetInputLayout(r.edge_layout.Get());
+        const UINT es = sizeof(EdgeVertex);
+        const UINT eo = 0;
+        ID3D11Buffer* tvb = cube.triad_vb.Get();
+        r.ctx->IASetVertexBuffers(0, 1, &tvb, &es, &eo);
+        r.ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_LINELIST);
+        r.ctx->VSSetShader(r.edge_vs.Get(), nullptr, 0);
+        r.ctx->PSSetShader(r.edge_ps.Get(), nullptr, 0);
+        r.ctx->Draw(6, 0);
+    }
+}
+
+struct NavCubeHit {
+    bool hit = false;
+    int face = -1; // 0..5
+    float target_yaw = 0.68f;
+    float target_pitch = 0.46f;
+};
+
+NavCubeHit HitTestNavCube(int mx, int my, int cube_x, int cube_y, int cube_size, const OrbitCamera& camera) noexcept {
+    NavCubeHit result{};
+    if (cube_size < 32 || mx < cube_x || my < cube_y || mx >= cube_x + cube_size || my >= cube_y + cube_size) {
+        return result;
+    }
+    using namespace DirectX;
+    const float ndc_x = (2.0f * static_cast<float>(mx - cube_x) / static_cast<float>(cube_size)) - 1.0f;
+    const float ndc_y = 1.0f - (2.0f * static_cast<float>(my - cube_y) / static_cast<float>(cube_size));
+
+    const XMMATRIX inv_vp = XMMatrixInverse(nullptr, BuildNavCubeViewProj(camera));
+    const XMVECTOR p_near = XMVector3TransformCoord(XMVectorSet(ndc_x, ndc_y, 0.0f, 1.0f), inv_vp);
+    const XMVECTOR p_far  = XMVector3TransformCoord(XMVectorSet(ndc_x, ndc_y, 1.0f, 1.0f), inv_vp);
+    const XMVECTOR ray_dir_v = XMVector3Normalize(XMVectorSubtract(p_far, p_near));
+
+    XMFLOAT3 ro{}, rd{};
+    XMStoreFloat3(&ro, p_near);
+    XMStoreFloat3(&rd, ray_dir_v);
+
+    // Ray-AABB slab intersection against [-1, 1]^3
+    float tmin = -1e9f, tmax = 1e9f;
+    const float o[3]{ro.x, ro.y, ro.z};
+    const float d[3]{rd.x, rd.y, rd.z};
+    for (int a = 0; a < 3; ++a) {
+        if (std::fabs(d[a]) < 1e-6f) {
+            if (o[a] < -1.0f || o[a] > 1.0f) return result;
+        } else {
+            float t1 = (-1.0f - o[a]) / d[a];
+            float t2 = ( 1.0f - o[a]) / d[a];
+            if (t1 > t2) std::swap(t1, t2);
+            tmin = (std::max)(tmin, t1);
+            tmax = (std::min)(tmax, t2);
+            if (tmin > tmax) return result;
+        }
+    }
+    if (tmax < 0.0f) return result;
+    const float t = (tmin >= 0.0f) ? tmin : tmax;
+    const float hx = ro.x + rd.x * t;
+    const float hy = ro.y + rd.y * t;
+    const float hz = ro.z + rd.z * t;
+
+    result.hit = true;
+    const float ax = std::fabs(hx), ay = std::fabs(hy), az = std::fabs(hz);
+
+    // Identify dominant face for hover highlighting
+    if (az >= ax && az >= ay) {
+        result.face = (hz >= 0.0f) ? 0 : 1;
+    } else if (ay >= ax && ay >= az) {
+        result.face = (hy < 0.0f) ? 2 : 3;
+    } else {
+        result.face = (hx >= 0.0f) ? 4 : 5;
+    }
+
+    // Corner click -> isometric corner; Edge click -> 45-deg edge view; Face click -> exact orthogonal view
+    const float sx = (ax > 0.68f) ? (hx >= 0.0f ? 1.0f : -1.0f) : 0.0f;
+    const float sy = (ay > 0.68f) ? (hy >= 0.0f ? 1.0f : -1.0f) : 0.0f;
+    const float sz = (az > 0.68f) ? (hz >= 0.0f ? 1.0f : -1.0f) : 0.0f;
+    const int active_axes = (sx != 0.0f ? 1 : 0) + (sy != 0.0f ? 1 : 0) + (sz != 0.0f ? 1 : 0);
+
+    constexpr float kPi = 3.14159265f;
+    if (active_axes >= 2) {
+        const float horiz = std::sqrt(sx * sx + sy * sy);
+        if (horiz > 0.01f) {
+            result.target_yaw = std::atan2(sy, sx);
+            result.target_pitch = std::atan2(sz, horiz);
+            result.target_pitch = (std::clamp)(result.target_pitch, -1.54f, 1.54f);
+            return result;
+        }
+    }
+
+    switch (result.face) {
+        case 0: result.target_yaw = -kPi * 0.5f; result.target_pitch =  1.54f; break; // +Z Top (XY)
+        case 1: result.target_yaw = -kPi * 0.5f; result.target_pitch = -1.54f; break; // -Z Bottom (-XY)
+        case 2: result.target_yaw = -kPi * 0.5f; result.target_pitch =  0.00f; break; // -Y Front (XZ)
+        case 3: result.target_yaw =  kPi * 0.5f; result.target_pitch =  0.00f; break; // +Y Back (-XZ)
+        case 4: result.target_yaw =  0.00f;      result.target_pitch =  0.00f; break; // +X Right (YZ)
+        case 5: result.target_yaw =  kPi;        result.target_pitch =  0.00f; break; // -X Left (-YZ)
+        default: break;
+    }
+    return result;
+}
+
 struct ViewerState {
     D3DResources d3d;
+    NavCubeResources nav_cube;
     ComPtr<IDXGISwapChain> swap_chain;
     ComPtr<ID3D11Texture2D> msaa_rt;
     ComPtr<ID3D11RenderTargetView> msaa_rtv;
@@ -716,6 +1160,14 @@ struct ViewerState {
     float explode_target = 0.0f;
     bool animating_explode = false;
 
+    // Smooth camera view transition & ViewCube state
+    bool animating_camera = false;
+    float cam_target_yaw = 0.68f;
+    float cam_target_pitch = 0.46f;
+    int nav_hovered_face = -1;
+    wchar_t pending_axis_key = 0;
+    ULONGLONG pending_axis_tick = 0;
+
     int hovered_btn_id = 0;
     std::vector<uint8_t> selected_parts;
     std::vector<HTREEITEM> node_to_item;
@@ -728,6 +1180,45 @@ struct ViewerState {
     int total_drag_px = 0;
 
     int Dip(int v) const noexcept { return MulDiv(v, dpi, 96); }
+
+    void GetNavCubeRect(int& out_x, int& out_y, int& out_size) const noexcept {
+        out_size = Dip(136);
+        const int margin = Dip(12);
+        out_x = static_cast<int>(vp_width) - out_size - margin;
+        out_y = margin;
+    }
+
+    void AnimateCameraTo(float target_yaw, float target_pitch) {
+        cam_target_yaw = target_yaw;
+        cam_target_pitch = (std::clamp)(target_pitch, -1.54f, 1.54f);
+        animating_camera = true;
+        if (main_hwnd) {
+            SetTimer(main_hwnd, kCamTimerId, 16, nullptr);
+        }
+    }
+
+    static float WrapAngleDiff(float target, float current) noexcept {
+        constexpr float kPi = 3.14159265f;
+        float d = std::fmod(target - current, 2.0f * kPi);
+        if (d > kPi) d -= 2.0f * kPi;
+        if (d < -kPi) d += 2.0f * kPi;
+        return d;
+    }
+
+    void SwitchPlaneView(int plane_kind) {
+        // plane_kind: 0 = XY (Top/+Z <-> Bottom/-Z), 1 = XZ (Front/-Y <-> Back/+Y), 2 = YZ (Right/+X <-> Left/-X)
+        constexpr float kPi = 3.14159265f;
+        if (plane_kind == 0) {
+            const bool already_top = (std::fabs(camera.pitch - 1.54f) < 0.15f);
+            AnimateCameraTo(-kPi * 0.5f, already_top ? -1.54f : 1.54f);
+        } else if (plane_kind == 1) {
+            const bool already_front = (std::fabs(camera.pitch) < 0.15f && std::fabs(WrapAngleDiff(-kPi * 0.5f, camera.yaw)) < 0.2f);
+            AnimateCameraTo(already_front ? (kPi * 0.5f) : (-kPi * 0.5f), 0.0f);
+        } else if (plane_kind == 2) {
+            const bool already_right = (std::fabs(camera.pitch) < 0.15f && std::fabs(WrapAngleDiff(0.0f, camera.yaw)) < 0.2f);
+            AnimateCameraTo(already_right ? kPi : 0.0f, 0.0f);
+        }
+    }
 
     bool IsToggleActive(int ctrl_id) const noexcept {
         switch (ctrl_id) {
@@ -972,6 +1463,12 @@ struct ViewerState {
         DrawFrame(d3d, msaa_rtv.Get(), msaa_dsv.Get(), vp_width, vp_height,
             camera, model_radius, wireframe, show_edges, explode_factor, &selected_parts);
 
+        int cx = 0, cy = 0, csize = 0;
+        GetNavCubeRect(cx, cy, csize);
+        if (cx >= 0 && cy >= 0) {
+            DrawNavCube(d3d, nav_cube, msaa_rtv.Get(), msaa_dsv.Get(), cx, cy, csize, camera, nav_hovered_face);
+        }
+
         ComPtr<ID3D11Texture2D> backbuffer;
         if (SUCCEEDED(swap_chain->GetBuffer(0, IID_PPV_ARGS(&backbuffer)))) {
             if (msaa_count > 1) {
@@ -1042,23 +1539,52 @@ struct ViewerState {
     }
 
     void HandleKey(WPARAM wp) {
+        constexpr float kPi = 3.14159265f;
+        const ULONGLONG now = GetTickCount64();
+
+        // Two-key plane shortcuts: X+Y (XY Top/-XY Bottom), X+Z (XZ Front/-XZ Back), Y+Z (YZ Right/-YZ Left)
+        if (wp == 'X' || wp == 'Y' || wp == 'Z') {
+            const wchar_t cur = static_cast<wchar_t>(wp);
+            if (pending_axis_key != 0 && pending_axis_key != cur && (now - pending_axis_tick) <= 750ull) {
+                const wchar_t a = (std::min)(pending_axis_key, cur);
+                const wchar_t b = (std::max)(pending_axis_key, cur);
+                pending_axis_key = 0;
+                if (a == L'X' && b == L'Y') {
+                    SwitchPlaneView(0); // XY
+                } else if (a == L'X' && b == L'Z') {
+                    SwitchPlaneView(1); // XZ
+                } else if (a == L'Y' && b == L'Z') {
+                    SwitchPlaneView(2); // YZ
+                }
+                return;
+            }
+            pending_axis_key = cur;
+            pending_axis_tick = now;
+            return;
+        }
+        pending_axis_key = 0;
+
         if (wp == VK_ESCAPE) {
             PostMessageW(main_hwnd, WM_CLOSE, 0, 0);
         } else if (wp == 'R') {
+            animating_camera = false;
+            KillTimer(main_hwnd, kCamTimerId);
             camera.FitBounds(bounds, explode_factor);
             RenderNow();
-        } else if (wp == '1') {
-            camera.yaw = 0.68f; camera.pitch = 0.46f;
-            RenderNow();
-        } else if (wp == '2') {
-            camera.yaw = -1.5707963f; camera.pitch = 0.0f;
-            RenderNow();
-        } else if (wp == '3') {
-            camera.yaw = -1.5707963f; camera.pitch = 1.54f;
-            RenderNow();
-        } else if (wp == '4') {
-            camera.yaw = 0.0f; camera.pitch = 0.0f;
-            RenderNow();
+        } else if (wp == '0' || wp == '7' || wp == VK_NUMPAD0 || wp == VK_NUMPAD7) {
+            AnimateCameraTo(0.68f, 0.46f); // Isometric
+        } else if (wp == '1' || wp == VK_NUMPAD1) {
+            AnimateCameraTo(-kPi * 0.5f, 0.0f);  // Front (XZ)
+        } else if (wp == '2' || wp == VK_NUMPAD2) {
+            AnimateCameraTo( kPi * 0.5f, 0.0f);  // Back (-XZ)
+        } else if (wp == '3' || wp == VK_NUMPAD3) {
+            AnimateCameraTo( 0.0f,       0.0f);  // Right (YZ)
+        } else if (wp == '4' || wp == VK_NUMPAD4) {
+            AnimateCameraTo( kPi,        0.0f);  // Left (-YZ)
+        } else if (wp == '5' || wp == VK_NUMPAD5) {
+            AnimateCameraTo(-kPi * 0.5f,  1.54f); // Top (XY)
+        } else if (wp == '6' || wp == VK_NUMPAD6) {
+            AnimateCameraTo(-kPi * 0.5f, -1.54f); // Bottom (-XY)
         } else if (wp == 'W') {
             wireframe = !wireframe;
             InvalidateToolbarButtons();
@@ -1074,7 +1600,7 @@ struct ViewerState {
             LayoutChildren(rc.right - rc.left, rc.bottom - rc.top);
             InvalidateToolbarButtons();
             InvalidateRect(main_hwnd, nullptr, TRUE);
-        } else if (wp == 'X') {
+        } else if (wp == 'B' || wp == VK_SPACE) {
             ToggleExplodeAnimated();
         } else if (wp == VK_OEM_PLUS || wp == VK_ADD) {
             SetExplodeImmediate(explode_factor + 0.1f);
@@ -1193,8 +1719,15 @@ LRESULT CALLBACK ViewportWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             state->dragging_pan = false;
             ReleaseCapture();
             if (was_click) {
-                const int32_t picked = state->PickPartAtPixel(up_pt.x, up_pt.y);
-                state->SelectPartFrom3D(picked);
+                int cx = 0, cy = 0, csize = 0;
+                state->GetNavCubeRect(cx, cy, csize);
+                const NavCubeHit nh = HitTestNavCube(up_pt.x, up_pt.y, cx, cy, csize, state->camera);
+                if (nh.hit) {
+                    state->AnimateCameraTo(nh.target_yaw, nh.target_pitch);
+                } else {
+                    const int32_t picked = state->PickPartAtPixel(up_pt.x, up_pt.y);
+                    state->SelectPartFrom3D(picked);
+                }
             }
             return 0;
         }
@@ -1219,6 +1752,10 @@ LRESULT CALLBACK ViewportWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             const float dy = static_cast<float>(idy);
             state->last_mouse = cur;
             if (state->dragging_orbit) {
+                if (state->animating_camera) {
+                    state->animating_camera = false;
+                    KillTimer(state->main_hwnd, kCamTimerId);
+                }
                 state->camera.yaw -= dx * 0.008f;
                 state->camera.pitch = (std::clamp)(state->camera.pitch + dy * 0.008f, -1.54f, 1.54f);
                 state->RenderNow();
@@ -1238,9 +1775,24 @@ LRESULT CALLBACK ViewportWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 tgt = XMVectorAdd(tgt, XMVectorScale(cam_up, dy * scale));
                 XMStoreFloat3(&state->camera.target, tgt);
                 state->RenderNow();
+            } else {
+                int cx = 0, cy = 0, csize = 0;
+                state->GetNavCubeRect(cx, cy, csize);
+                const NavCubeHit nh = HitTestNavCube(cur.x, cur.y, cx, cy, csize, state->camera);
+                const int next_hover = nh.hit ? nh.face : -1;
+                if (next_hover != state->nav_hovered_face) {
+                    state->nav_hovered_face = next_hover;
+                    state->RenderNow();
+                }
             }
             return 0;
         }
+        case WM_SETCURSOR:
+            if (LOWORD(lp) == HTCLIENT && state->nav_hovered_face >= 0) {
+                SetCursor(LoadCursorW(nullptr, IDC_HAND));
+                return TRUE;
+            }
+            return DefWindowProcW(hwnd, msg, wp, lp);
         case WM_MOUSEWHEEL: {
             const int delta = GET_WHEEL_DELTA_WPARAM(wp);
             const float factor = delta > 0 ? 0.88f : 1.136f;
@@ -1320,6 +1872,11 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 }
                 return 0;
             }
+            if (hdr->idFrom == kTreeView && hdr->code == TVN_KEYDOWN) {
+                const auto* tvkd = reinterpret_cast<const NMTVKEYDOWN*>(lp);
+                state->HandleKey(tvkd->wVKey);
+                return 0;
+            }
             if (hdr->idFrom == kSliderExplode && hdr->code == NM_CUSTOMDRAW) {
                 auto* cd = reinterpret_cast<LPNMCUSTOMDRAW>(lp);
                 if (cd->dwDrawStage == CDDS_PREPAINT) {
@@ -1390,10 +1947,10 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     state->camera.FitBounds(state->bounds, 0.0f);
                     state->RenderNow();
                     break;
-                case kBtnIso:     state->HandleKey('1'); break;
-                case kBtnFront:   state->HandleKey('2'); break;
-                case kBtnTop:     state->HandleKey('3'); break;
-                case kBtnRight:   state->HandleKey('4'); break;
+                case kBtnIso:     state->HandleKey('0'); break;
+                case kBtnFront:   state->SwitchPlaneView(1); break; // XZ (Front / Back)
+                case kBtnTop:     state->SwitchPlaneView(0); break; // XY (Top / Bottom)
+                case kBtnRight:   state->SwitchPlaneView(2); break; // YZ (Right / Left)
                 case kBtnWire:    state->HandleKey('W'); break;
                 case kBtnEdges:   state->HandleKey('E'); break;
                 case kBtnExplode: state->ToggleExplodeAnimated(); break;
@@ -1420,6 +1977,19 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 }
                 state->UpdateExplodeUi();
                 state->RenderNow();
+            } else if (wp == kCamTimerId && state->animating_camera) {
+                const float dyaw = ViewerState::WrapAngleDiff(state->cam_target_yaw, state->camera.yaw);
+                const float dpitch = state->cam_target_pitch - state->camera.pitch;
+                if (std::fabs(dyaw) < 0.006f && std::fabs(dpitch) < 0.006f) {
+                    state->camera.yaw = state->cam_target_yaw;
+                    state->camera.pitch = state->cam_target_pitch;
+                    state->animating_camera = false;
+                    KillTimer(hwnd, kCamTimerId);
+                } else {
+                    state->camera.yaw += dyaw * 0.28f;
+                    state->camera.pitch += dpitch * 0.28f;
+                }
+                state->RenderNow();
             }
             return 0;
         case WM_MOUSEWHEEL: {
@@ -1435,6 +2005,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         case WM_DESTROY:
             KillTimer(hwnd, kAnimTimerId);
+            KillTimer(hwnd, kCamTimerId);
             if (state->ui_font) { DeleteObject(state->ui_font); state->ui_font = nullptr; }
             if (state->ui_font_bold) { DeleteObject(state->ui_font_bold); state->ui_font_bold = nullptr; }
             if (state->toolbar_brush) { DeleteObject(state->toolbar_brush); state->toolbar_brush = nullptr; }
@@ -1639,15 +2210,15 @@ bool RunInteractiveViewer(
     };
 
     int x = 12;
-    make_btn(L"装配树 (T)", kBtnTree, x, 86); x += 98;
-    make_btn(L"复位 (R)", kBtnReset, x, 72); x += 78;
-    make_btn(L"等轴测", kBtnIso, x, 62); x += 68;
-    make_btn(L"正视", kBtnFront, x, 50); x += 56;
-    make_btn(L"俯视", kBtnTop, x, 50); x += 56;
-    make_btn(L"右视", kBtnRight, x, 50); x += 64;
+    make_btn(L"装配树 (T)", kBtnTree, x, 86); x += 96;
+    make_btn(L"复位 (R)", kBtnReset, x, 70); x += 76;
+    make_btn(L"等轴测", kBtnIso, x, 60); x += 66;
+    make_btn(L"XZ (正)", kBtnFront, x, 64); x += 70;
+    make_btn(L"XY (俯)", kBtnTop, x, 64); x += 70;
+    make_btn(L"YZ (右)", kBtnRight, x, 64); x += 74;
     make_btn(L"线框 (W)", kBtnWire, x, 72); x += 78;
-    make_btn(L"边线 (E)", kBtnEdges, x, 72); x += 84;
-    make_btn(L"爆炸视图 (X)", kBtnExplode, x, 98); x += 106;
+    make_btn(L"边线 (E)", kBtnEdges, x, 72); x += 82;
+    make_btn(L"爆炸视图 (B)", kBtnExplode, x, 96); x += 104;
 
     state.slider_hwnd = CreateWindowExW(0, TRACKBAR_CLASSW, L"",
         WS_CHILD | WS_VISIBLE | TBS_HORZ | TBS_NOTICKS,
@@ -1724,6 +2295,7 @@ bool RunInteractiveViewer(
         DestroyWindow(state.main_hwnd);
         return false;
     }
+    InitNavCube(state.d3d.device.Get(), state.nav_cube);
 
     state.selected_parts.assign(state.d3d.parts.size(), 0);
     state.PopulateAssemblyTree();

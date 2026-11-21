@@ -211,7 +211,7 @@ int RunViewerMode(const std::filesystem::path& input_path) {
         return 10;
     }
     const std::wstring title = L"Pulse CAD 3D - " + input_path.filename().wstring() +
-        L"  [左键:旋转/点击选中 | 右键:平移 | 滚轮:缩放 | T:装配树 | X:爆炸 | W:线框 | R:复位]";
+        L"  [左键:旋转/选中 | 右键:平移 | 滚轮:缩放 | XY/XZ/YZ/1-6:视图 | B:爆炸 | T:树 | W:线框 | R:复位]";
     if (!RunInteractiveViewer(mesh, title, error)) {
         std::wstring msg(error.begin(), error.end());
         MessageBoxW(nullptr, msg.c_str(), L"Pulse CAD 3D Viewer", MB_OK | MB_ICONERROR);

@@ -85,6 +85,8 @@ struct BoundingBox {
 };
 
 struct CadPart {
+    std::string name;
+    int32_t tree_node_index = -1;
     uint32_t index_start = 0;
     uint32_t index_count = 0;
     uint32_t edge_start = 0;
@@ -94,12 +96,21 @@ struct CadPart {
     float explode_weight = 1.0f;
 };
 
+struct CadTreeNode {
+    int32_t parent_index = -1; // -1 for root
+    int32_t part_index = -1;   // >= 0 for geometry leaf in CadMesh::parts, -1 for assembly group
+    std::string name;          // UTF-8 display name
+    uint32_t face_count = 0;
+    uint32_t triangle_count = 0;
+};
+
 struct CadMesh {
     std::string format;
     std::vector<CadVertex> vertices;
     std::vector<uint32_t> indices;
     std::vector<EdgeVertex> edge_vertices; // Line list pairs
-    std::vector<CadPart> parts;            // Explodable components / solids / faces
+    std::vector<CadPart> parts;            // Explodable & pickable components / solids / faces
+    std::vector<CadTreeNode> tree_nodes;   // Assembly / part hierarchy for UI tree
     BoundingBox bounds;
     uint32_t face_count = 0;
     uint32_t solid_count = 0;
@@ -116,15 +127,37 @@ struct CadMesh {
         return indices.size() < 3u || !bounds.valid;
     }
 
+    void EnsureTreePopulated(const std::string& root_name) {
+        if (!tree_nodes.empty()) return;
+        CadTreeNode root{};
+        root.parent_index = -1;
+        root.part_index = -1;
+        root.name = root_name.empty() ? "Model" : root_name;
+        root.face_count = face_count;
+        root.triangle_count = TriangleCount();
+        tree_nodes.push_back(root);
+
+        for (size_t i = 0; i < parts.size(); ++i) {
+            CadTreeNode node{};
+            node.parent_index = 0;
+            node.part_index = static_cast<int32_t>(i);
+            node.name = parts[i].name.empty() ? ("Part " + std::to_string(i + 1)) : parts[i].name;
+            node.triangle_count = parts[i].index_count / 3u;
+            parts[i].tree_node_index = static_cast<int32_t>(tree_nodes.size());
+            tree_nodes.push_back(std::move(node));
+        }
+    }
+
     void FinalizeExplodeVectors() noexcept {
         if (parts.empty() && !indices.empty()) {
             CadPart whole{};
+            whole.name = "Part 1";
             whole.index_start = 0;
             whole.index_count = static_cast<uint32_t>(indices.size());
             whole.edge_start = 0;
             whole.edge_count = static_cast<uint32_t>(edge_vertices.size());
             whole.bounds = bounds;
-            parts.push_back(whole);
+            parts.push_back(std::move(whole));
         }
         if (parts.size() <= 1u || !bounds.valid) {
             for (auto& p : parts) {
@@ -147,10 +180,8 @@ struct CadMesh {
 
             if (dist > asm_radius * 0.03f) {
                 part.explode_dir = {dx / dist, dy / dist, dz / dist};
-                // Parts further from center travel slightly further so nested layers separate cleanly.
                 part.explode_weight = 0.55f + 0.75f * (std::min)(dist / asm_radius, 1.5f);
             } else {
-                // Deterministic golden-angle fallback for concentric parts sharing the exact center.
                 const float t = static_cast<float>(i + 1u) / static_cast<float>(parts.size() + 1u);
                 const float angle = static_cast<float>(i) * 2.3999632f;
                 const float z = 1.0f - 2.0f * t;

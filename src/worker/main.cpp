@@ -187,7 +187,7 @@ int RunViewerMode(const std::filesystem::path& input_path) {
         return 10;
     }
     const std::wstring title = L"Pulse CAD 3D - " + input_path.filename().wstring() +
-        L"  [左键:旋转 | 右键/中键:平移 | 滚轮:缩放 | X:爆炸视图 | W:线框 | R:复位]";
+        L"  [左键:旋转/点击选中 | 右键:平移 | 滚轮:缩放 | T:装配树 | X:爆炸 | W:线框 | R:复位]";
     if (!RunInteractiveViewer(mesh, title, error)) {
         std::wstring msg(error.begin(), error.end());
         MessageBoxW(nullptr, msg.c_str(), L"Pulse CAD 3D Viewer", MB_OK | MB_ICONERROR);
@@ -199,6 +199,8 @@ int RunViewerMode(const std::filesystem::path& input_path) {
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
+    // Enable crisp Per-Monitor V2 DPI scaling for HiDPI displays (prevents blurry toolbar/text).
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     // Suppress Windows Error Reporting popups if a malformed CAD file triggers a crash inside this isolated worker.
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
 

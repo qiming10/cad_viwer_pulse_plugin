@@ -113,8 +113,10 @@ void BuildPartsFromTriangles(const std::vector<RawTri>& tris, CadMesh& out_mesh)
         }
     }
 
+    bool used_face_groups = false;
     // If single connected body, partition by coarse normal orientation so Exploded View still separates faces cleanly.
     if (groups.size() <= 1u && tris.size() <= 400'000u) {
+        used_face_groups = true;
         groups.clear();
         std::unordered_map<int, size_t> dir_to_group;
         for (uint32_t i = 0; i < static_cast<uint32_t>(tris.size()); ++i) {
@@ -138,9 +140,11 @@ void BuildPartsFromTriangles(const std::vector<RawTri>& tris, CadMesh& out_mesh)
     out_mesh.indices.reserve(tris.size() * 3u);
     out_mesh.parts.reserve(groups.size());
 
+    size_t part_num = 1;
     for (const auto& grp : groups) {
         if (grp.empty()) continue;
         CadPart part{};
+        part.name = (used_face_groups ? "面组 " : "实体 ") + std::to_string(part_num++);
         part.index_start = static_cast<uint32_t>(out_mesh.indices.size());
         for (uint32_t ti : grp) {
             const auto& t = tris[ti];
@@ -159,13 +163,14 @@ void BuildPartsFromTriangles(const std::vector<RawTri>& tris, CadMesh& out_mesh)
             out_mesh.bounds.Expand(t.c.x, t.c.y, t.c.z);
         }
         part.index_count = static_cast<uint32_t>(out_mesh.indices.size()) - part.index_start;
-        out_mesh.parts.push_back(part);
+        out_mesh.parts.push_back(std::move(part));
     }
 
     out_mesh.format = "STL";
     out_mesh.face_count = out_mesh.TriangleCount();
     out_mesh.solid_count = static_cast<uint32_t>(out_mesh.parts.size());
     out_mesh.FinalizeExplodeVectors();
+    out_mesh.EnsureTreePopulated("STL 网格模型");
 }
 
 bool TryLoadBinaryStl(const std::vector<uint8_t>& bytes, CadMesh& out_mesh) {

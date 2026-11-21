@@ -23,11 +23,14 @@
 #include <Poly_Triangulation.hxx>
 #include <Quantity_ColorRGBA.hxx>
 #include <STEPCAFControl_Reader.hxx>
+#include <STEPCAFControl_Writer.hxx>
 #include <STEPControl_Reader.hxx>
 #include <STEPControl_Writer.hxx>
 #include <Standard_Failure.hxx>
+#include <TCollection_ExtendedString.hxx>
 #include <TDF_Label.hxx>
 #include <TDF_LabelSequence.hxx>
+#include <TDataStd_Name.hxx>
 #include <TDocStd_Document.hxx>
 #include <TopExp.hxx>
 #include <TopExp_Explorer.hxx>
@@ -49,17 +52,41 @@
 #include <algorithm>
 #include <cmath>
 #include <fstream>
+#include <string>
 #include <vector>
 
 namespace pulse_cad {
 namespace {
 
 constexpr Color4 kDefaultCadColor{0.68f, 0.75f, 0.82f, 1.0f};
-constexpr Color4 kDefaultEdgeColor{0.14f, 0.17f, 0.22f, 0.85f};
+constexpr Color4 kDefaultEdgeColor{0.15f, 0.19f, 0.25f, 0.80f};
 
 std::string PathToUtf8String(const std::filesystem::path& path) {
     const auto u8 = path.u8string();
     return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
+}
+
+std::string ExtendedToUtf8(const TCollection_ExtendedString& ext) {
+    const Standard_Integer len = ext.LengthOfCString();
+    if (len <= 0) return {};
+    std::string out(static_cast<size_t>(len) + 1u, '\0');
+    Standard_PCharacter ptr = out.data();
+    const Standard_Integer written = ext.ToUTF8CString(ptr);
+    out.resize(static_cast<size_t>((std::max)(0, written)));
+    return out;
+}
+
+std::string ReadLabelName(const TDF_Label& label) {
+    if (label.IsNull()) return {};
+    Handle(TDataStd_Name) attr;
+    if (label.FindAttribute(TDataStd_Name::GetID(), attr) && !attr.IsNull()) {
+        std::string s = ExtendedToUtf8(attr->Get());
+        while (!s.empty() && (s.back() == ' ' || s.back() == '\r' || s.back() == '\n' || s.back() == '\t')) {
+            s.pop_back();
+        }
+        return s;
+    }
+    return {};
 }
 
 Color4 ResolveShapeColor(
@@ -121,33 +148,57 @@ Vec3 ComputeTriNormal(const gp_Pnt& a, const gp_Pnt& b, const gp_Pnt& c) noexcep
 struct PartInput {
     TopoDS_Shape shape;
     Color4 default_color = kDefaultCadColor;
+    std::string name;
+    int32_t parent_tree_node = 0;
 };
 
-void CollectXcafLeaves(
+int32_t AddTreeNode(CadMesh& mesh, int32_t parent_idx, int32_t part_idx, std::string name) {
+    CadTreeNode node{};
+    node.parent_index = parent_idx;
+    node.part_index = part_idx;
+    node.name = std::move(name);
+    const int32_t idx = static_cast<int32_t>(mesh.tree_nodes.size());
+    mesh.tree_nodes.push_back(std::move(node));
+    return idx;
+}
+
+void CollectXcafHierarchy(
     const Handle(XCAFDoc_ShapeTool)& shape_tool,
     const Handle(XCAFDoc_ColorTool)& color_tool,
     const TDF_Label& label,
     const TopLoc_Location& parent_loc,
     const Color4& inherited_color,
+    int32_t parent_tree_idx,
+    const std::string& ref_name_override,
+    CadMesh& out_mesh,
     std::vector<PartInput>& out_parts) {
     if (label.IsNull()) return;
 
     const Color4 cur_color = ResolveLabelColor(color_tool, label, inherited_color);
+    std::string label_name = ReadLabelName(label);
+    if (label_name.empty()) {
+        label_name = ref_name_override;
+    }
 
     if (shape_tool->IsReference(label)) {
         TDF_Label ref_label;
         if (shape_tool->GetReferredShape(label, ref_label)) {
             const TopLoc_Location next_loc = parent_loc * shape_tool->GetLocation(label);
-            CollectXcafLeaves(shape_tool, color_tool, ref_label, next_loc, cur_color, out_parts);
+            std::string chosen_name = !label_name.empty() ? label_name : ReadLabelName(ref_label);
+            CollectXcafHierarchy(shape_tool, color_tool, ref_label, next_loc, cur_color,
+                parent_tree_idx, chosen_name, out_mesh, out_parts);
         }
         return;
     }
 
     if (shape_tool->IsAssembly(label)) {
+        const std::string asm_name = !label_name.empty() ? label_name : ("装配体 " + std::to_string(out_mesh.tree_nodes.size()));
+        const int32_t asm_node = AddTreeNode(out_mesh, parent_tree_idx, -1, asm_name);
         TDF_LabelSequence comps;
         shape_tool->GetComponents(label, comps);
         for (Standard_Integer i = 1; i <= comps.Length(); ++i) {
-            CollectXcafLeaves(shape_tool, color_tool, comps.Value(i), parent_loc, cur_color, out_parts);
+            CollectXcafHierarchy(shape_tool, color_tool, comps.Value(i), parent_loc, cur_color,
+                asm_node, {}, out_mesh, out_parts);
         }
         return;
     }
@@ -157,59 +208,63 @@ void CollectXcafLeaves(
         if (!parent_loc.IsIdentity()) {
             shape = shape.Moved(parent_loc);
         }
-        out_parts.push_back({shape, cur_color});
+        const std::string part_name = !label_name.empty() ? label_name : ("零件 " + std::to_string(out_parts.size() + 1u));
+        out_parts.push_back({shape, cur_color, part_name, parent_tree_idx});
     }
 }
 
-void SplitShapeIntoExplodableParts(const TopoDS_Shape& shape, const Color4& color, std::vector<PartInput>& out_parts) {
-    if (shape.IsNull()) return;
+void ExpandSinglePartIfNeeded(const PartInput& input, CadMesh& out_mesh, std::vector<PartInput>& expanded) {
+    if (input.shape.IsNull()) return;
 
     TopTools_IndexedMapOfShape solids;
-    TopExp::MapShapes(shape, TopAbs_SOLID, solids);
+    TopExp::MapShapes(input.shape, TopAbs_SOLID, solids);
     if (solids.Extent() > 1) {
+        const int32_t grp = AddTreeNode(out_mesh, input.parent_tree_node, -1, input.name);
         for (Standard_Integer i = 1; i <= solids.Extent(); ++i) {
-            out_parts.push_back({solids(i), color});
+            expanded.push_back({solids(i), input.default_color, "实体 " + std::to_string(i), grp});
         }
         return;
     }
 
     TopTools_IndexedMapOfShape shells;
-    TopExp::MapShapes(shape, TopAbs_SHELL, shells);
+    TopExp::MapShapes(input.shape, TopAbs_SHELL, shells);
     if (shells.Extent() > 1) {
+        const int32_t grp = AddTreeNode(out_mesh, input.parent_tree_node, -1, input.name);
         for (Standard_Integer i = 1; i <= shells.Extent(); ++i) {
-            out_parts.push_back({shells(i), color});
+            expanded.push_back({shells(i), input.default_color, "壳体 " + std::to_string(i), grp});
         }
         return;
     }
 
-    // Single solid / single shell: split by faces (if reasonable count) so Exploded View still works smoothly.
     TopTools_IndexedMapOfShape faces;
-    TopExp::MapShapes(shape, TopAbs_FACE, faces);
+    TopExp::MapShapes(input.shape, TopAbs_FACE, faces);
     if (faces.Extent() > 1 && faces.Extent() <= 256) {
+        const int32_t grp = AddTreeNode(out_mesh, input.parent_tree_node, -1, input.name);
         for (Standard_Integer i = 1; i <= faces.Extent(); ++i) {
-            out_parts.push_back({faces(i), color});
+            expanded.push_back({faces(i), input.default_color, "曲面 " + std::to_string(i), grp});
         }
         return;
     }
 
-    out_parts.push_back({shape, color});
+    expanded.push_back(input);
 }
 
 void AppendPartGeometry(
-    const TopoDS_Shape& part_shape,
-    const Color4& part_default_color,
+    const PartInput& input,
     const Handle(XCAFDoc_ColorTool)& color_tool,
     double linear_deflection,
     CadMesh& out_mesh) {
     CadPart part{};
+    part.name = input.name;
     part.index_start = static_cast<uint32_t>(out_mesh.indices.size());
     part.edge_start = static_cast<uint32_t>(out_mesh.edge_vertices.size());
 
-    const Color4 root_color = ResolveShapeColor(color_tool, part_shape, part_default_color);
+    const Color4 root_color = ResolveShapeColor(color_tool, input.shape, input.default_color);
 
     TopTools_IndexedMapOfShape faces;
-    TopExp::MapShapes(part_shape, TopAbs_FACE, faces);
-    out_mesh.face_count += static_cast<uint32_t>(faces.Extent());
+    TopExp::MapShapes(input.shape, TopAbs_FACE, faces);
+    const uint32_t local_faces = static_cast<uint32_t>(faces.Extent());
+    out_mesh.face_count += local_faces;
 
     for (Standard_Integer fi = 1; fi <= faces.Extent(); ++fi) {
         const TopoDS_Face& face = TopoDS::Face(faces(fi));
@@ -287,7 +342,7 @@ void AppendPartGeometry(
 
     // Extract topological CAD edges, skipping periodic closed seam edges on smooth cylinders/cones.
     TopTools_IndexedDataMapOfShapeListOfShape edge_to_faces;
-    TopExp::MapShapesAndAncestors(part_shape, TopAbs_EDGE, TopAbs_FACE, edge_to_faces);
+    TopExp::MapShapesAndAncestors(input.shape, TopAbs_EDGE, TopAbs_FACE, edge_to_faces);
 
     for (Standard_Integer ei = 1; ei <= edge_to_faces.Extent(); ++ei) {
         const TopoDS_Edge& edge = TopoDS::Edge(edge_to_faces.FindKey(ei));
@@ -299,6 +354,26 @@ void AppendPartGeometry(
             BRep_Tool::IsClosed(edge, TopoDS::Face(adj_faces.First()))) {
             continue;
         }
+
+        // Prefer analytical curve sampling for smooth circular arcs/fillets; fallback to mesh polygons.
+        bool emitted_curve = false;
+        try {
+            BRepAdaptor_Curve curve(edge);
+            GCPnts_QuasiUniformDeflection sampler(curve, (std::max)(linear_deflection * 0.75, 1e-4));
+            if (sampler.IsDone() && sampler.NbPoints() >= 2 && sampler.NbPoints() <= 2048) {
+                for (Standard_Integer i = 1; i < sampler.NbPoints(); ++i) {
+                    const gp_Pnt a = sampler.Value(i);
+                    const gp_Pnt b = sampler.Value(i + 1);
+                    out_mesh.edge_vertices.push_back({static_cast<float>(a.X()), static_cast<float>(a.Y()), static_cast<float>(a.Z()),
+                        kDefaultEdgeColor.r, kDefaultEdgeColor.g, kDefaultEdgeColor.b, kDefaultEdgeColor.a});
+                    out_mesh.edge_vertices.push_back({static_cast<float>(b.X()), static_cast<float>(b.Y()), static_cast<float>(b.Z()),
+                        kDefaultEdgeColor.r, kDefaultEdgeColor.g, kDefaultEdgeColor.b, kDefaultEdgeColor.a});
+                }
+                emitted_curve = true;
+            }
+        } catch (...) {
+        }
+        if (emitted_curve) continue;
 
         TopLoc_Location edge_loc;
         Handle(Poly_Polygon3D) poly3d = BRep_Tool::Polygon3D(edge, edge_loc);
@@ -338,48 +413,35 @@ void AppendPartGeometry(
                 out_mesh.edge_vertices.push_back({static_cast<float>(b.X()), static_cast<float>(b.Y()), static_cast<float>(b.Z()),
                     kDefaultEdgeColor.r, kDefaultEdgeColor.g, kDefaultEdgeColor.b, kDefaultEdgeColor.a});
             }
-            continue;
-        }
-
-        try {
-            BRepAdaptor_Curve curve(edge);
-            GCPnts_QuasiUniformDeflection sampler(curve, linear_deflection * 2.0);
-            if (sampler.IsDone() && sampler.NbPoints() >= 2) {
-                for (Standard_Integer i = 1; i < sampler.NbPoints(); ++i) {
-                    const gp_Pnt a = sampler.Value(i);
-                    const gp_Pnt b = sampler.Value(i + 1);
-                    out_mesh.edge_vertices.push_back({static_cast<float>(a.X()), static_cast<float>(a.Y()), static_cast<float>(a.Z()),
-                        kDefaultEdgeColor.r, kDefaultEdgeColor.g, kDefaultEdgeColor.b, kDefaultEdgeColor.a});
-                    out_mesh.edge_vertices.push_back({static_cast<float>(b.X()), static_cast<float>(b.Y()), static_cast<float>(b.Z()),
-                        kDefaultEdgeColor.r, kDefaultEdgeColor.g, kDefaultEdgeColor.b, kDefaultEdgeColor.a});
-                }
-            }
-        } catch (...) {
         }
     }
 
     part.index_count = static_cast<uint32_t>(out_mesh.indices.size()) - part.index_start;
     part.edge_count = static_cast<uint32_t>(out_mesh.edge_vertices.size()) - part.edge_start;
     if (part.index_count > 0) {
-        out_mesh.parts.push_back(part);
+        const int32_t part_idx = static_cast<int32_t>(out_mesh.parts.size());
+        const int32_t node_idx = AddTreeNode(out_mesh, input.parent_tree_node, part_idx, part.name);
+        out_mesh.tree_nodes[node_idx].face_count = local_faces;
+        out_mesh.tree_nodes[node_idx].triangle_count = part.index_count / 3u;
+        part.tree_node_index = node_idx;
+        out_mesh.parts.push_back(std::move(part));
     }
 }
 
 void TessellateParts(
     const std::vector<PartInput>& raw_parts,
     const Handle(XCAFDoc_ColorTool)& color_tool,
+    const std::string& root_name,
     CadMesh& out_mesh) {
     if (raw_parts.empty()) return;
 
-    // Expand single-leaf compounds into solids/shells/faces so Exploded View always has meaningful parts.
     std::vector<PartInput> parts;
     if (raw_parts.size() == 1u) {
-        SplitShapeIntoExplodableParts(raw_parts[0].shape, raw_parts[0].default_color, parts);
+        ExpandSinglePartIfNeeded(raw_parts[0], out_mesh, parts);
     } else {
         parts = raw_parts;
     }
 
-    // Build a temporary compound to compute overall bounding box & adaptive tessellation deflection.
     TopoDS_Compound whole;
     BRep_Builder builder;
     builder.MakeCompound(whole);
@@ -399,31 +461,36 @@ void TessellateParts(
         diag = (std::max)(std::sqrt(dx * dx + dy * dy + dz * dz), 1e-3);
     }
 
-    const double linear_deflection = (std::clamp)(diag * 0.0025, 1e-4, 5.0);
-    const double angular_deflection = 0.35;
+    // Finer tessellation & angular tolerance for smooth circular bores, fillets and edges.
+    const double linear_deflection = (std::clamp)(diag * 0.0018, 1e-4, 3.0);
+    const double angular_deflection = 0.24;
     BRepMesh_IncrementalMesh mesher(whole, linear_deflection, Standard_False, angular_deflection, Standard_True);
     mesher.Perform();
 
     for (const auto& p : parts) {
         if (!p.shape.IsNull()) {
-            AppendPartGeometry(p.shape, p.default_color, color_tool, linear_deflection, out_mesh);
+            AppendPartGeometry(p, color_tool, linear_deflection, out_mesh);
         }
     }
 
     out_mesh.solid_count = static_cast<uint32_t>(out_mesh.parts.size());
     out_mesh.FinalizeExplodeVectors();
+    out_mesh.EnsureTreePopulated(root_name);
 }
 
-void ExtractXcafDocument(const Handle(TDocStd_Document)& doc, CadMesh& out_mesh) {
+void ExtractXcafDocument(const Handle(TDocStd_Document)& doc, const std::string& file_stem, CadMesh& out_mesh) {
     Handle(XCAFDoc_ShapeTool) shape_tool = XCAFDoc_DocumentTool::ShapeTool(doc->Main());
     Handle(XCAFDoc_ColorTool) color_tool = XCAFDoc_DocumentTool::ColorTool(doc->Main());
     TDF_LabelSequence free_shapes;
     shape_tool->GetFreeShapes(free_shapes);
+
+    const int32_t root_idx = AddTreeNode(out_mesh, -1, -1, file_stem.empty() ? "CAD 装配体" : file_stem);
     std::vector<PartInput> parts;
     for (Standard_Integer i = 1; i <= free_shapes.Length(); ++i) {
-        CollectXcafLeaves(shape_tool, color_tool, free_shapes.Value(i), TopLoc_Location(), kDefaultCadColor, parts);
+        CollectXcafHierarchy(shape_tool, color_tool, free_shapes.Value(i), TopLoc_Location(),
+            kDefaultCadColor, root_idx, {}, out_mesh, parts);
     }
-    TessellateParts(parts, color_tool, out_mesh);
+    TessellateParts(parts, color_tool, file_stem, out_mesh);
 }
 
 } // namespace
@@ -432,6 +499,7 @@ bool HasOcctSupport() noexcept { return true; }
 
 WorkerStatus LoadOcctFile(const std::filesystem::path& path, OcctFormat format, CadMesh& out_mesh, std::string& error) {
     out_mesh = {};
+    const std::string file_stem = PathToUtf8String(path.filename());
     try {
         if (format == OcctFormat::Brep) {
             std::ifstream stream(path, std::ios::binary);
@@ -447,8 +515,9 @@ WorkerStatus LoadOcctFile(const std::filesystem::path& path, OcctFormat format, 
                 return WorkerStatus::LoadFailed;
             }
             out_mesh.format = "BREP";
-            std::vector<PartInput> single{{shape, kDefaultCadColor}};
-            TessellateParts(single, Handle(XCAFDoc_ColorTool)(), out_mesh);
+            const int32_t root_idx = AddTreeNode(out_mesh, -1, -1, file_stem);
+            std::vector<PartInput> single{{shape, kDefaultCadColor, "BREP 模型", root_idx}};
+            TessellateParts(single, Handle(XCAFDoc_ColorTool)(), file_stem, out_mesh);
             return out_mesh.Empty() ? WorkerStatus::EmptyGeometry : WorkerStatus::Ok;
         }
 
@@ -460,7 +529,7 @@ WorkerStatus LoadOcctFile(const std::filesystem::path& path, OcctFormat format, 
 
             STEPCAFControl_Reader caf_reader;
             caf_reader.SetColorMode(Standard_True);
-            caf_reader.SetNameMode(Standard_False);
+            caf_reader.SetNameMode(Standard_True);
             caf_reader.SetLayerMode(Standard_False);
 
             std::ifstream stream(path, std::ios::binary);
@@ -468,24 +537,26 @@ WorkerStatus LoadOcctFile(const std::filesystem::path& path, OcctFormat format, 
                 error = "Failed to open STEP file.";
                 return WorkerStatus::LoadFailed;
             }
-            const std::string utf8_name = PathToUtf8String(path.filename());
-            if (caf_reader.ReadStream(utf8_name.c_str(), stream) == IFSelect_RetDone && caf_reader.Transfer(doc)) {
-                ExtractXcafDocument(doc, out_mesh);
+            if (caf_reader.ReadStream(file_stem.c_str(), stream) == IFSelect_RetDone && caf_reader.Transfer(doc)) {
+                ExtractXcafDocument(doc, file_stem, out_mesh);
                 if (!out_mesh.Empty()) {
                     return WorkerStatus::Ok;
                 }
             }
 
+            out_mesh = {};
+            out_mesh.format = "STEP";
             stream.clear();
             stream.seekg(0, std::ios::beg);
             STEPControl_Reader reader;
-            if (reader.ReadStream(utf8_name.c_str(), stream) != IFSelect_RetDone) {
+            if (reader.ReadStream(file_stem.c_str(), stream) != IFSelect_RetDone) {
                 error = "Failed to parse STEP file.";
                 return WorkerStatus::LoadFailed;
             }
             reader.TransferRoots();
-            std::vector<PartInput> single{{reader.OneShape(), kDefaultCadColor}};
-            TessellateParts(single, Handle(XCAFDoc_ColorTool)(), out_mesh);
+            const int32_t root_idx = AddTreeNode(out_mesh, -1, -1, file_stem);
+            std::vector<PartInput> single{{reader.OneShape(), kDefaultCadColor, "STEP 模型", root_idx}};
+            TessellateParts(single, Handle(XCAFDoc_ColorTool)(), file_stem, out_mesh);
             return out_mesh.Empty() ? WorkerStatus::EmptyGeometry : WorkerStatus::Ok;
         }
 
@@ -498,23 +569,26 @@ WorkerStatus LoadOcctFile(const std::filesystem::path& path, OcctFormat format, 
 
             IGESCAFControl_Reader caf_reader;
             caf_reader.SetColorMode(Standard_True);
-            caf_reader.SetNameMode(Standard_False);
+            caf_reader.SetNameMode(Standard_True);
             caf_reader.SetLayerMode(Standard_False);
             if (caf_reader.ReadFile(utf8_path.c_str()) == IFSelect_RetDone && caf_reader.Transfer(doc)) {
-                ExtractXcafDocument(doc, out_mesh);
+                ExtractXcafDocument(doc, file_stem, out_mesh);
                 if (!out_mesh.Empty()) {
                     return WorkerStatus::Ok;
                 }
             }
 
+            out_mesh = {};
+            out_mesh.format = "IGES";
             IGESControl_Reader reader;
             if (reader.ReadFile(utf8_path.c_str()) != IFSelect_RetDone) {
                 error = "Failed to parse IGES file.";
                 return WorkerStatus::LoadFailed;
             }
             reader.TransferRoots();
-            std::vector<PartInput> single{{reader.OneShape(), kDefaultCadColor}};
-            TessellateParts(single, Handle(XCAFDoc_ColorTool)(), out_mesh);
+            const int32_t root_idx = AddTreeNode(out_mesh, -1, -1, file_stem);
+            std::vector<PartInput> single{{reader.OneShape(), kDefaultCadColor, "IGES 模型", root_idx}};
+            TessellateParts(single, Handle(XCAFDoc_ColorTool)(), file_stem, out_mesh);
             return out_mesh.Empty() ? WorkerStatus::EmptyGeometry : WorkerStatus::Ok;
         }
 
@@ -534,7 +608,6 @@ WorkerStatus LoadOcctFile(const std::filesystem::path& path, OcctFormat format, 
 
 bool GenerateOcctTestFixtures(const std::filesystem::path& output_dir, std::string& error) {
     try {
-        // Multi-part mechanical assembly (4 distinct solids) to test both normal and exploded views!
         const TopoDS_Shape bore = BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(0.0, 0.0, -2.0), gp_Dir(0.0, 0.0, 1.0)), 7.0, 42.0).Shape();
         const TopoDS_Shape base_plate = BRepAlgoAPI_Cut(
             BRepPrimAPI_MakeBox(gp_Pnt(-32.0, -22.0, 0.0), 64.0, 44.0, 10.0).Shape(), bore).Shape();
@@ -554,21 +627,38 @@ bool GenerateOcctTestFixtures(const std::filesystem::path& output_dir, std::stri
         // 1. BREP
         {
             std::ofstream brep_out(output_dir / L"sample_fixture_中文.brep", std::ios::binary);
-            if (!brep_out) {
-                error = "Failed to open BREP fixture output.";
-                return false;
-            }
+            if (!brep_out) { error = "Failed to open BREP fixture output."; return false; }
             BRepTools::Write(assembly, brep_out);
-            if (!brep_out) {
-                error = "Failed to write BREP fixture.";
-                return false;
-            }
+            if (!brep_out) { error = "Failed to write BREP fixture."; return false; }
         }
-        // 2. STEP
+        // 2. Named XCAF STEP assembly with distinct part colors
         {
-            STEPControl_Writer writer;
-            if (writer.Transfer(assembly, STEPControl_AsIs) != IFSelect_RetDone) {
-                error = "Failed to transfer assembly for STEP fixture.";
+            Handle(TDocStd_Document) doc;
+            Handle(XCAFApp_Application) app = XCAFApp_Application::GetApplication();
+            app->NewDocument("MDTV-XCAF", doc);
+            Handle(XCAFDoc_ShapeTool) st = XCAFDoc_DocumentTool::ShapeTool(doc->Main());
+            Handle(XCAFDoc_ColorTool) ct = XCAFDoc_DocumentTool::ColorTool(doc->Main());
+
+            const TDF_Label asm_label = st->NewShape();
+            TDataStd_Name::Set(asm_label, TCollection_ExtendedString("Flange_Assembly", Standard_True));
+
+            auto add_part = [&](const TopoDS_Shape& shp, const char* name, double r, double g, double b) {
+                const TDF_Label p = st->AddShape(shp, Standard_False);
+                TDataStd_Name::Set(p, TCollection_ExtendedString(name, Standard_True));
+                ct->SetColor(p, Quantity_Color(r, g, b, Quantity_TOC_RGB), XCAFDoc_ColorSurf);
+                st->AddComponent(asm_label, p, TopLoc_Location());
+            };
+            add_part(base_plate, "Base_Flange", 0.56, 0.65, 0.76);
+            add_part(center_sleeve, "Center_Sleeve", 0.72, 0.78, 0.84);
+            add_part(pin_left, "Locating_Pin_Left", 0.82, 0.66, 0.42);
+            add_part(pin_right, "Locating_Pin_Right", 0.82, 0.66, 0.42);
+            st->UpdateAssemblies();
+
+            STEPCAFControl_Writer writer;
+            writer.SetColorMode(Standard_True);
+            writer.SetNameMode(Standard_True);
+            if (!writer.Transfer(doc, STEPControl_AsIs)) {
+                error = "Failed to transfer XCAF assembly for STEP fixture.";
                 return false;
             }
             std::ofstream step_out(output_dir / L"sample_fixture_中文.step", std::ios::binary);

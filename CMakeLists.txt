@@ -92,6 +92,7 @@ target_link_libraries(cad_worker PRIVATE
     dxgi
     d3dcompiler
     comctl32
+    uxtheme
     user32
     gdi32
     shell32

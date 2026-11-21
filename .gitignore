@@ -1,0 +1,26 @@
+# Build outputs & local caches
+/build/
+/dist/
+/release/
+/tmp-*/
+
+# NEVER commit your signing private key!
+/local-signing-key/
+*.blob
+
+# Large vendored third-party checkouts & local OCCT build
+/third_party/pulse/
+/third_party/occt-src/
+/third_party/occt-build/
+/third_party/occt-install/
+/third_party/occt-cmake-init.cmake
+
+# Visual Studio / IDE / OS junk
+/.vs/
+/out/
+*.user
+*.suo
+*.pdb
+*.log
+.DS_Store
+Thumbs.db

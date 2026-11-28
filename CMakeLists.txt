@@ -82,6 +82,7 @@ add_executable(cad_worker WIN32
 )
 target_include_directories(cad_worker PRIVATE
     "${CMAKE_CURRENT_LIST_DIR}/src"
+    "${PULSE_SDK_INCLUDE}"
 )
 target_compile_definitions(cad_worker PRIVATE
     PULSE_CAD_HAS_OCCT=${PULSE_CAD_HAS_OCCT}
@@ -89,7 +90,10 @@ target_compile_definitions(cad_worker PRIVATE
 target_compile_options(cad_worker PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(cad_worker PRIVATE
     d3d11
+    d2d1
+    dwrite
     dxgi
+    dcomp
     d3dcompiler
     comctl32
     uxtheme
@@ -137,6 +141,7 @@ if(PULSE_CAD_BUILD_TESTS)
         PULSE_CAD_HAS_OCCT=${PULSE_CAD_HAS_OCCT}
     )
     target_compile_options(cad_preview_test PRIVATE /W4 /permissive- /utf-8)
+    target_link_libraries(cad_preview_test PRIVATE d3d11 dxgi dcomp)
     add_dependencies(cad_preview_test pulse_cad_preview cad_worker)
     add_test(NAME cad_preview_e2e COMMAND cad_preview_test)
 endif()

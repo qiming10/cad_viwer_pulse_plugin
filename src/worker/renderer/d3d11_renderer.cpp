@@ -1,21 +1,32 @@
 #define NOMINMAX
 #include "worker/renderer/d3d11_renderer.h"
+#include <pulse/preview_viewport.h>
 
 #include <windows.h>
 #include <windowsx.h>
 #include <commctrl.h>
 #include <uxtheme.h>
 #include <DirectXMath.h>
+#include <d2d1_1.h>
 #include <d3d11.h>
 #include <d3dcompiler.h>
+#include <dcomp.h>
+#include <dwrite.h>
 #include <dxgi.h>
+#include <dxgi1_3.h>
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
+#include <deque>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #pragma comment(linker, "\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='amd64' publicKeyToken='6595b64144ccf1df' language='*'\"")
@@ -72,6 +83,16 @@ std::wstring Utf8ToWideStr(const std::string& s) {
 }
 
 constexpr const char* kBackgroundShaderSrc = R"(
+cbuffer SceneCB : register(b0) {
+    float4x4 mvp;
+    float4x4 world;
+    float4 cameraPos;
+    float4 lightKeyDir;
+    float4 lightFillDir;
+    float4 highlightParams; // w > 0.5 => dark studio theme
+    float4 overrideColor;
+};
+
 struct VSOut {
     float4 pos : SV_POSITION;
     float2 uv  : TEXCOORD0;
@@ -86,8 +107,9 @@ VSOut VSMain(uint id : SV_VertexID) {
 }
 
 float4 PSMain(VSOut i) : SV_TARGET {
-    float3 topColor = float3(0.94, 0.96, 0.985);
-    float3 botColor = float3(0.83, 0.87, 0.925);
+    bool dark = highlightParams.w > 0.5;
+    float3 topColor = dark ? float3(0.145, 0.160, 0.190) : float3(0.94, 0.96, 0.985);
+    float3 botColor = dark ? float3(0.090, 0.100, 0.125) : float3(0.83, 0.87, 0.925);
     float3 bg = lerp(topColor, botColor, saturate(i.uv.y));
     float2 d = i.uv - float2(0.5, 0.45);
     float vignette = saturate(1.0 - dot(d, d) * 0.36);
@@ -302,7 +324,7 @@ struct OrbitCamera {
         distance = (std::max)(r / 0.30f, 1e-3f);
     }
 
-    CameraFrame BuildFrame(float aspect, float model_radius, float explode_factor) const noexcept {
+    CameraFrame BuildFrame(float aspect, float model_radius, float explode_factor, bool ortho = false) const noexcept {
         using namespace DirectX;
         const float cp = std::cos(pitch);
         const float sp = std::sin(pitch);
@@ -315,15 +337,22 @@ struct OrbitCamera {
         const XMVECTOR up = XMVectorSet(0.0f, 0.0f, 1.0f, 0.0f);
 
         const float effective_radius = model_radius * (1.0f + explode_factor * 1.4f);
-        const float near_plane = (std::max)(distance - effective_radius * 2.0f, distance * 0.12f);
-        const float far_plane = distance + effective_radius * 3.0f + 1.0f;
+        const float safe_aspect = (std::max)(aspect, 0.1f);
+        const float fov_y = XMConvertToRadians(38.0f);
+        const float near_plane = ortho
+            ? (std::max)(0.001f, distance - effective_radius * 4.0f)
+            : (std::max)(distance - effective_radius * 2.0f, distance * 0.12f);
+        const float far_plane = distance + effective_radius * 4.0f + 1.0f;
 
         const XMMATRIX view = XMMatrixLookAtRH(eye, tgt, up);
-        const XMMATRIX proj = XMMatrixPerspectiveFovRH(XMConvertToRadians(38.0f), (std::max)(aspect, 0.1f), near_plane, far_plane);
+        const XMMATRIX proj = ortho
+            ? XMMatrixOrthographicRH(2.0f * distance * std::tan(fov_y * 0.5f) * safe_aspect,
+                                     2.0f * distance * std::tan(fov_y * 0.5f), near_plane, far_plane)
+            : XMMatrixPerspectiveFovRH(fov_y, safe_aspect, near_plane, far_plane);
 
         const XMVECTOR view_dir = XMVector3Normalize(XMVectorSubtract(eye, tgt));
         const XMVECTOR right_dir = XMVector3Normalize(XMVector3Cross(up, view_dir));
-        const XMVECTOR cam_up = XMVector3Normalize(XMVector3Cross(right_dir, view_dir));
+        const XMVECTOR cam_up = XMVector3Normalize(XMVector3Cross(view_dir, right_dir));
         const XMVECTOR key_dir = XMVector3Normalize(
             XMVectorAdd(XMVectorAdd(XMVectorScale(view_dir, 0.55f), XMVectorScale(right_dir, 0.45f)),
                         XMVectorScale(cam_up, 0.80f)));
@@ -418,7 +447,7 @@ void QueryBestMsaa(ID3D11Device* device, DXGI_FORMAT fmt, UINT& out_count, UINT&
     out_quality = 0;
 }
 
-bool InitPipelineAndGeometry(D3DResources& r, const CadMesh& mesh, std::string& error) {
+bool InitPipelineStates(D3DResources& r, std::string& error) {
     ComPtr<ID3DBlob> vs_blob, ps_blob, pick_blob;
 
     if (!CompileShader(kBackgroundShaderSrc, "VSMain", "vs_4_0", vs_blob, error) ||
@@ -490,51 +519,6 @@ bool InitPipelineAndGeometry(D3DResources& r, const CadMesh& mesh, std::string& 
         return false;
     }
 
-    D3D11_BUFFER_DESC vb_desc{};
-    vb_desc.ByteWidth = static_cast<UINT>(mesh.vertices.size() * sizeof(CadVertex));
-    vb_desc.Usage = D3D11_USAGE_IMMUTABLE;
-    vb_desc.BindFlags = D3D11_BIND_VERTEX_BUFFER;
-    D3D11_SUBRESOURCE_DATA vb_data{mesh.vertices.data(), 0, 0};
-    if (FAILED(r.device->CreateBuffer(&vb_desc, &vb_data, &r.mesh_vb))) {
-        error = "Failed to create mesh vertex buffer.";
-        return false;
-    }
-
-    D3D11_BUFFER_DESC ib_desc{};
-    ib_desc.ByteWidth = static_cast<UINT>(mesh.indices.size() * sizeof(uint32_t));
-    ib_desc.Usage = D3D11_USAGE_IMMUTABLE;
-    ib_desc.BindFlags = D3D11_BIND_INDEX_BUFFER;
-    D3D11_SUBRESOURCE_DATA ib_data{mesh.indices.data(), 0, 0};
-    if (FAILED(r.device->CreateBuffer(&ib_desc, &ib_data, &r.mesh_ib))) {
-        error = "Failed to create mesh index buffer.";
-        return false;
-    }
-    r.total_indices = static_cast<uint32_t>(mesh.indices.size());
-
-    if (!mesh.edge_vertices.empty()) {
-        D3D11_BUFFER_DESC evb_desc{};
-        evb_desc.ByteWidth = static_cast<UINT>(mesh.edge_vertices.size() * sizeof(EdgeVertex));
-        evb_desc.Usage = D3D11_USAGE_IMMUTABLE;
-        evb_desc.BindFlags = D3D11_BIND_VERTEX_BUFFER;
-        D3D11_SUBRESOURCE_DATA evb_data{mesh.edge_vertices.data(), 0, 0};
-        if (SUCCEEDED(r.device->CreateBuffer(&evb_desc, &evb_data, &r.edge_vb))) {
-            r.total_edge_vertices = static_cast<uint32_t>(mesh.edge_vertices.size());
-        }
-    }
-
-    r.parts = mesh.parts;
-    r.tree_nodes = mesh.tree_nodes;
-    if (r.parts.empty()) {
-        CadPart whole{};
-        whole.name = "Part 1";
-        whole.index_start = 0;
-        whole.index_count = r.total_indices;
-        whole.edge_start = 0;
-        whole.edge_count = r.total_edge_vertices;
-        whole.bounds = mesh.bounds;
-        r.parts.push_back(std::move(whole));
-    }
-
     D3D11_RASTERIZER_DESC rs_desc{};
     rs_desc.FillMode = D3D11_FILL_SOLID;
     rs_desc.CullMode = D3D11_CULL_NONE;
@@ -594,6 +578,71 @@ bool InitPipelineAndGeometry(D3DResources& r, const CadMesh& mesh, std::string& 
     return true;
 }
 
+bool UploadMeshGeometry(D3DResources& r, const CadMesh& mesh, std::string& error) {
+    r.mesh_vb.Reset();
+    r.mesh_ib.Reset();
+    r.edge_vb.Reset();
+    r.total_indices = 0;
+    r.total_edge_vertices = 0;
+    r.parts.clear();
+    r.tree_nodes.clear();
+
+    if (mesh.vertices.empty() || mesh.indices.empty()) {
+        error = "Empty CAD geometry.";
+        return false;
+    }
+
+    D3D11_BUFFER_DESC vb_desc{};
+    vb_desc.ByteWidth = static_cast<UINT>(mesh.vertices.size() * sizeof(CadVertex));
+    vb_desc.Usage = D3D11_USAGE_IMMUTABLE;
+    vb_desc.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+    D3D11_SUBRESOURCE_DATA vb_data{mesh.vertices.data(), 0, 0};
+    if (FAILED(r.device->CreateBuffer(&vb_desc, &vb_data, &r.mesh_vb))) {
+        error = "Failed to create mesh vertex buffer.";
+        return false;
+    }
+
+    D3D11_BUFFER_DESC ib_desc{};
+    ib_desc.ByteWidth = static_cast<UINT>(mesh.indices.size() * sizeof(uint32_t));
+    ib_desc.Usage = D3D11_USAGE_IMMUTABLE;
+    ib_desc.BindFlags = D3D11_BIND_INDEX_BUFFER;
+    D3D11_SUBRESOURCE_DATA ib_data{mesh.indices.data(), 0, 0};
+    if (FAILED(r.device->CreateBuffer(&ib_desc, &ib_data, &r.mesh_ib))) {
+        error = "Failed to create mesh index buffer.";
+        return false;
+    }
+    r.total_indices = static_cast<uint32_t>(mesh.indices.size());
+
+    if (!mesh.edge_vertices.empty()) {
+        D3D11_BUFFER_DESC evb_desc{};
+        evb_desc.ByteWidth = static_cast<UINT>(mesh.edge_vertices.size() * sizeof(EdgeVertex));
+        evb_desc.Usage = D3D11_USAGE_IMMUTABLE;
+        evb_desc.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+        D3D11_SUBRESOURCE_DATA evb_data{mesh.edge_vertices.data(), 0, 0};
+        if (SUCCEEDED(r.device->CreateBuffer(&evb_desc, &evb_data, &r.edge_vb))) {
+            r.total_edge_vertices = static_cast<uint32_t>(mesh.edge_vertices.size());
+        }
+    }
+
+    r.parts = mesh.parts;
+    r.tree_nodes = mesh.tree_nodes;
+    if (r.parts.empty()) {
+        CadPart whole{};
+        whole.name = "Part 1";
+        whole.index_start = 0;
+        whole.index_count = r.total_indices;
+        whole.edge_start = 0;
+        whole.edge_count = r.total_edge_vertices;
+        whole.bounds = mesh.bounds;
+        r.parts.push_back(std::move(whole));
+    }
+    return true;
+}
+
+bool InitPipelineAndGeometry(D3DResources& r, const CadMesh& mesh, std::string& error) {
+    return InitPipelineStates(r, error) && UploadMeshGeometry(r, mesh, error);
+}
+
 XMMATRIX ComputePartWorld(const CadPart& part, bool exploded, float explode_scale) noexcept {
     if (!exploded) {
         return DirectX::XMMatrixIdentity();
@@ -636,21 +685,38 @@ void DrawFrame(
     bool wireframe,
     bool show_edges,
     float explode_factor,
-    const std::vector<uint8_t>* selected_parts) {
+    const std::vector<uint8_t>* selected_parts,
+    bool dark_theme = false,
+    bool ortho = false,
+    uint32_t viewport_x = 0) {
     using namespace DirectX;
-    const float clear_color[4] = {0.88f, 0.91f, 0.95f, 1.0f};
+    const float clear_color[4] = {
+        dark_theme ? 0.11f : 0.88f,
+        dark_theme ? 0.12f : 0.91f,
+        dark_theme ? 0.15f : 0.95f,
+        1.0f
+    };
     r.ctx->ClearRenderTargetView(rtv, clear_color);
     r.ctx->ClearDepthStencilView(dsv, D3D11_CLEAR_DEPTH, 1.0f, 0);
 
-    D3D11_VIEWPORT vp{};
-    vp.Width = static_cast<float>(width);
-    vp.Height = static_cast<float>(height);
-    vp.MinDepth = 0.0f;
-    vp.MaxDepth = 1.0f;
-    r.ctx->RSSetViewports(1, &vp);
+    D3D11_VIEWPORT bg_vp{};
+    bg_vp.Width = static_cast<float>(width);
+    bg_vp.Height = static_cast<float>(height);
+    bg_vp.MinDepth = 0.0f;
+    bg_vp.MaxDepth = 1.0f;
+    r.ctx->RSSetViewports(1, &bg_vp);
     r.ctx->OMSetRenderTargets(1, &rtv, dsv);
 
     // 1. Studio gradient background
+    D3D11_MAPPED_SUBRESOURCE bg_mapped{};
+    if (SUCCEEDED(r.ctx->Map(r.scene_cb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &bg_mapped))) {
+        SceneConstants sc{};
+        sc.highlight_params = XMFLOAT4(0.0f, 0.0f, 0.0f, dark_theme ? 1.0f : 0.0f);
+        std::memcpy(bg_mapped.pData, &sc, sizeof(sc));
+        r.ctx->Unmap(r.scene_cb.Get(), 0);
+    }
+    ID3D11Buffer* bg_cb[] = {r.scene_cb.Get()};
+    r.ctx->PSSetConstantBuffers(0, 1, bg_cb);
     r.ctx->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFFu);
     r.ctx->OMSetDepthStencilState(r.ds_disabled.Get(), 0);
     r.ctx->RSSetState(r.rs_solid.Get());
@@ -660,8 +726,21 @@ void DrawFrame(
     r.ctx->PSSetShader(r.bg_ps.Get(), nullptr, 0);
     r.ctx->Draw(3, 0);
 
+    const uint32_t vp_left = (std::min)(viewport_x, width > 16u ? width - 16u : 0u);
+    const uint32_t scene_w = (std::max)(1u, width - vp_left);
+    D3D11_VIEWPORT vp{};
+    vp.TopLeftX = static_cast<float>(vp_left);
+    vp.TopLeftY = 0.0f;
+    vp.Width = static_cast<float>(scene_w);
+    vp.Height = static_cast<float>(height);
+    vp.MinDepth = 0.0f;
+    vp.MaxDepth = 1.0f;
+    r.ctx->RSSetViewports(1, &vp);
+
     const float clamped_explode = (std::clamp)(explode_factor, 0.0f, 1.0f);
-    const CameraFrame frame = camera.BuildFrame(static_cast<float>(width) / static_cast<float>(height), model_radius, clamped_explode);
+    const CameraFrame frame = camera.BuildFrame(
+        static_cast<float>(scene_w) / static_cast<float>((std::max)(1u, height)),
+        model_radius, clamped_explode, ortho);
     ID3D11Buffer* cbs[] = {r.scene_cb.Get()};
     r.ctx->VSSetConstantBuffers(0, 1, cbs);
     r.ctx->PSSetConstantBuffers(0, 1, cbs);
@@ -1768,8 +1847,9 @@ LRESULT CALLBACK ViewportWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 const XMVECTOR view_dir = XMVector3Normalize(XMVectorSet(cp * cy, cp * sy, sp, 0.0f));
                 const XMVECTOR up = XMVectorSet(0.0f, 0.0f, 1.0f, 0.0f);
                 const XMVECTOR right_dir = XMVector3Normalize(XMVector3Cross(up, view_dir));
-                const XMVECTOR cam_up = XMVector3Normalize(XMVector3Cross(right_dir, view_dir));
-                const float scale = state->camera.distance * 0.0014f;
+                const XMVECTOR cam_up = XMVector3Normalize(XMVector3Cross(view_dir, right_dir));
+                const float world_h = 2.0f * state->camera.distance * std::tan(XMConvertToRadians(38.0f) * 0.5f);
+                const float scale = world_h / (std::max)(1.0f, static_cast<float>(state->vp_height));
                 XMVECTOR tgt = XMLoadFloat3(&state->camera.target);
                 tgt = XMVectorAdd(tgt, XMVectorScale(right_dir, -dx * scale));
                 tgt = XMVectorAdd(tgt, XMVectorScale(cam_up, dy * scale));
@@ -2316,6 +2396,1443 @@ bool RunInteractiveViewer(
         DispatchMessageW(&msg);
     }
     return true;
+}
+
+namespace {
+
+bool ReadExactPipe(HANDLE h, void* dst, size_t bytes) noexcept {
+    auto* ptr = static_cast<uint8_t*>(dst);
+    size_t offset = 0;
+    while (offset < bytes) {
+        DWORD chunk = 0;
+        const DWORD want = static_cast<DWORD>((std::min)(bytes - offset, static_cast<size_t>(1u << 20)));
+        if (!ReadFile(h, ptr + offset, want, &chunk, nullptr) || chunk == 0) {
+            return false;
+        }
+        offset += chunk;
+    }
+    return true;
+}
+
+bool WriteExactPipe(HANDLE h, const void* src, size_t bytes) noexcept {
+    const auto* ptr = static_cast<const uint8_t*>(src);
+    size_t offset = 0;
+    while (offset < bytes) {
+        DWORD written = 0;
+        const DWORD want = static_cast<DWORD>((std::min)(bytes - offset, static_cast<size_t>(1u << 20)));
+        if (!WriteFile(h, ptr + offset, want, &written, nullptr) || written == 0) {
+            return false;
+        }
+        offset += written;
+    }
+    return true;
+}
+
+std::string FormatGroupedCount(uint64_t value) {
+    std::string s = std::to_string(value);
+    for (int i = static_cast<int>(s.size()) - 3; i > 0; i -= 3) {
+        s.insert(static_cast<size_t>(i), 1, ',');
+    }
+    return s;
+}
+
+struct IncomingMsg {
+    VpMsgKind kind = VpMsgKind::Shutdown;
+    std::vector<uint8_t> payload;
+};
+
+struct LoadedMeshResult {
+    uint64_t generation = 0;
+    WorkerStatus status = WorkerStatus::LoadFailed;
+    CadMesh mesh;
+    std::string error;
+};
+
+struct DCompViewportRunner {
+    HANDLE pipe_in = nullptr;
+    HANDLE pipe_out = nullptr;
+    std::mutex out_mutex;
+
+    D3DResources d3d;
+    NavCubeResources nav_cube;
+    ComPtr<IDXGISwapChain1> swap_chain;
+    HANDLE dcomp_surface = nullptr;
+    ComPtr<ID3D11Texture2D> msaa_rt;
+    ComPtr<ID3D11RenderTargetView> msaa_rtv;
+    ComPtr<ID3D11DepthStencilView> msaa_dsv;
+    UINT msaa_count = 4;
+    UINT msaa_quality = 0;
+
+    ComPtr<ID3D11Texture2D> pick_tex;
+    ComPtr<ID3D11RenderTargetView> pick_rtv;
+    ComPtr<ID3D11DepthStencilView> pick_dsv;
+    ComPtr<ID3D11Texture2D> pick_stage;
+
+    // Direct2D + DirectWrite overlay for Fluent assembly tree (zero Win32 child HWND)
+    ComPtr<ID2D1Factory1> d2d_factory;
+    ComPtr<ID2D1Device> d2d_device;
+    ComPtr<ID2D1DeviceContext> d2d_ctx;
+    ComPtr<IDWriteFactory> dwrite_factory;
+    ComPtr<IDWriteTextFormat> font_title;
+    ComPtr<IDWriteTextFormat> font_item;
+    ComPtr<IDWriteTextFormat> font_small;
+
+    uint32_t vp_width = 800;
+    uint32_t vp_height = 600;
+    float dpi_scale = 1.0f;
+    bool dark_theme = false;
+    bool visible = true;
+
+    bool has_mesh = false;
+    std::string mesh_format;
+    uint32_t mesh_triangles = 0;
+    OrbitCamera camera;
+    BoundingBox bounds;
+    float model_radius = 1.0f;
+    bool wireframe = false;
+    bool show_edges = true;
+    bool ortho_mode = false;
+    float explode_factor = 0.0f;
+    float explode_target = 0.0f;
+    bool animating_explode = false;
+    bool animating_camera = false;
+    float cam_target_yaw = 0.68f;
+    float cam_target_pitch = 0.46f;
+    int nav_hovered_face = -1;
+    uint32_t last_cursor_sent = PULSE_VIEWPORT_CURSOR_ARROW;
+    bool last_esc_state_sent = false;
+    wchar_t pending_axis_key = 0;
+    ULONGLONG pending_axis_tick = 0;
+
+    std::vector<uint8_t> selected_parts;
+    int32_t selected_part_index = -1;
+
+    // Assembly tree overlay state
+    struct TreeRow {
+        int32_t node_index = -1;
+        int depth = 0;
+        bool has_children = false;
+        bool collapsed = false;
+    };
+    std::vector<CadTreeNode> ui_tree_nodes;
+    std::vector<uint8_t> tree_collapsed;
+    std::vector<TreeRow> visible_tree_rows;
+    bool show_tree = false;
+    int32_t selected_tree_node = -1;
+    int hovered_tree_row = -1;
+    bool hovered_tree_toggle = false;
+    float tree_scroll_y = 0.0f;
+
+    bool dragging_orbit = false;
+    bool dragging_pan = false;
+    float down_x = 0.0f, down_y = 0.0f;
+    float last_x = 0.0f, last_y = 0.0f;
+    float total_drag_px = 0.0f;
+
+    std::atomic<bool> stop_requested{false};
+    std::atomic<uint64_t> latest_generation{0};
+
+    std::mutex queue_mutex;
+    std::condition_variable queue_cv;
+    std::deque<IncomingMsg> inbox;
+    std::deque<LoadedMeshResult> loaded_results;
+
+    std::mutex load_mutex;
+    std::condition_variable load_cv;
+    bool has_load_job = false;
+    uint64_t load_job_gen = 0;
+    std::filesystem::path load_job_path;
+
+    ~DCompViewportRunner() {
+        if (dcomp_surface && dcomp_surface != INVALID_HANDLE_VALUE) {
+            CloseHandle(dcomp_surface);
+            dcomp_surface = nullptr;
+        }
+    }
+
+    bool SendEvent(VpEvtKind kind, const void* payload, uint32_t bytes) {
+        std::lock_guard lock(out_mutex);
+        VpPipeHeader hdr{kVpPipeMagic, static_cast<uint32_t>(kind), bytes, 0u};
+        if (!WriteExactPipe(pipe_out, &hdr, sizeof(hdr))) return false;
+        if (bytes > 0 && payload && !WriteExactPipe(pipe_out, payload, bytes)) return false;
+        return true;
+    }
+
+    void SendStatus(uint64_t generation, uint32_t state, const std::string& message) {
+        const uint32_t msg_bytes = static_cast<uint32_t>((std::min)(message.size(), size_t{500}));
+        std::vector<uint8_t> buf(sizeof(VpStatusHeader) + msg_bytes);
+        VpStatusHeader hdr{generation, state, msg_bytes};
+        std::memcpy(buf.data(), &hdr, sizeof(hdr));
+        if (msg_bytes > 0) std::memcpy(buf.data() + sizeof(hdr), message.data(), msg_bytes);
+        SendEvent(VpEvtKind::Status, buf.data(), static_cast<uint32_t>(buf.size()));
+    }
+
+    void SendCursorIfChanged(uint32_t cursor) {
+        if (cursor == last_cursor_sent) return;
+        last_cursor_sent = cursor;
+        VpCursorPayload p{cursor, 0u};
+        SendEvent(VpEvtKind::Cursor, &p, sizeof(p));
+    }
+
+    void SyncEscapeState() {
+        const bool has_esc = (selected_part_index >= 0) || (selected_tree_node >= 0) ||
+            (explode_factor > 0.02f) || (animating_explode && explode_target > 0.02f);
+        if (has_esc == last_esc_state_sent) return;
+        last_esc_state_sent = has_esc;
+        VpBoolPayload p{has_esc ? 1u : 0u, 0u};
+        SendEvent(VpEvtKind::EscapeState, &p, sizeof(p));
+    }
+
+    void SendFooter() {
+        if (!has_mesh) return;
+        std::string status = mesh_format.empty() ? "CAD" : mesh_format;
+        status += " · " + FormatGroupedCount(mesh_triangles) + " 面";
+        if (d3d.parts.size() > 1u) {
+            status += " · " + std::to_string(d3d.parts.size()) + " 部件";
+        }
+        if (ortho_mode) {
+            status += " · 正交";
+        }
+        const int pct = static_cast<int>(std::lround(explode_factor * 100.0f));
+        if (pct > 0) {
+            status += " · 爆炸 " + std::to_string(pct) + "%";
+        }
+        if (wireframe) {
+            status += " · 线框";
+        }
+        if (selected_tree_node >= 0 && static_cast<size_t>(selected_tree_node) < ui_tree_nodes.size()) {
+            const std::string& name = ui_tree_nodes[selected_tree_node].name;
+            if (!name.empty()) status += " · 选中: " + name;
+        } else if (selected_part_index >= 0 && static_cast<size_t>(selected_part_index) < d3d.parts.size()) {
+            const std::string& name = d3d.parts[selected_part_index].name;
+            if (!name.empty()) status += " · 选中: " + name;
+        }
+        const std::string hint = "左键旋转/点选 · 右键平移 · 滚轮缩放 · T 装配树 · P 正交 · B 爆炸 · W 线框 · 1-6 视图 · R 复位";
+        const uint32_t s_len = static_cast<uint32_t>((std::min)(status.size(), size_t{500}));
+        const uint32_t h_len = static_cast<uint32_t>((std::min)(hint.size(), size_t{500}));
+        std::vector<uint8_t> buf(sizeof(VpFooterHeader) + s_len + h_len);
+        VpFooterHeader hdr{s_len, h_len};
+        std::memcpy(buf.data(), &hdr, sizeof(hdr));
+        if (s_len > 0) std::memcpy(buf.data() + sizeof(hdr), status.data(), s_len);
+        if (h_len > 0) std::memcpy(buf.data() + sizeof(hdr) + s_len, hint.data(), h_len);
+        SendEvent(VpEvtKind::Footer, buf.data(), static_cast<uint32_t>(buf.size()));
+    }
+
+    int Dip(int v) const noexcept {
+        return (std::max)(1, static_cast<int>(std::lround(static_cast<float>(v) * dpi_scale)));
+    }
+
+    uint32_t TreePanelWidth() const noexcept {
+        if (!has_mesh || !show_tree || ui_tree_nodes.empty()) return 0u;
+        const int max_w = static_cast<int>(vp_width * 36u / 100u);
+        if (max_w < Dip(140)) return 0u;
+        return static_cast<uint32_t>((std::clamp)(Dip(236), Dip(160), max_w));
+    }
+
+    D2D1_RECT_F TreePillRect() const noexcept {
+        const float pad = static_cast<float>(Dip(12));
+        const float w = static_cast<float>(Dip(92));
+        const float h = static_cast<float>(Dip(30));
+        return D2D1::RectF(pad, pad, pad + w, pad + h);
+    }
+
+    D2D1_RECT_F TreeCloseBtnRect(uint32_t panel_w) const noexcept {
+        const float hdr_h = static_cast<float>(Dip(36));
+        const float btn = static_cast<float>(Dip(24));
+        const float right = static_cast<float>(panel_w) - static_cast<float>(Dip(8));
+        const float top = (hdr_h - btn) * 0.5f;
+        return D2D1::RectF(right - btn, top, right, top + btn);
+    }
+
+    void RecreateTextFormats() {
+        if (!dwrite_factory) return;
+        font_title.Reset();
+        font_item.Reset();
+        font_small.Reset();
+        auto make_fmt = [&](float dip_px, DWRITE_FONT_WEIGHT weight, ComPtr<IDWriteTextFormat>& out) {
+            if (SUCCEEDED(dwrite_factory->CreateTextFormat(
+                    L"Segoe UI Variable Text", nullptr, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                    dip_px * dpi_scale, L"zh-CN", &out)) && out) {
+                out->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                out->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                DWRITE_TRIMMING trim{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
+                ComPtr<IDWriteInlineObject> ellipsis;
+                dwrite_factory->CreateEllipsisTrimmingSign(out.Get(), &ellipsis);
+                out->SetTrimming(&trim, ellipsis.Get());
+            }
+        };
+        make_fmt(13.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, font_title);
+        make_fmt(12.5f, DWRITE_FONT_WEIGHT_NORMAL, font_item);
+        make_fmt(11.5f, DWRITE_FONT_WEIGHT_MEDIUM, font_small);
+    }
+
+    void InitD2D() {
+        if (!d3d.device) return;
+        ComPtr<IDXGIDevice> dxgi_dev;
+        if (FAILED(d3d.device.As(&dxgi_dev))) return;
+        D2D1_FACTORY_OPTIONS opts{};
+        if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory1),
+                &opts, reinterpret_cast<void**>(d2d_factory.GetAddressOf())))) return;
+        if (FAILED(d2d_factory->CreateDevice(dxgi_dev.Get(), &d2d_device))) return;
+        if (FAILED(d2d_device->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &d2d_ctx))) return;
+        d2d_ctx->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+        d2d_ctx->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+            reinterpret_cast<IUnknown**>(dwrite_factory.GetAddressOf()));
+        RecreateTextFormats();
+    }
+
+    void BuildUiTreeFromMesh() {
+        ui_tree_nodes = d3d.tree_nodes;
+        if (ui_tree_nodes.empty() && !d3d.parts.empty()) {
+            ui_tree_nodes.reserve(d3d.parts.size());
+            for (size_t i = 0; i < d3d.parts.size(); ++i) {
+                CadTreeNode node{};
+                node.parent_index = -1;
+                node.part_index = static_cast<int32_t>(i);
+                node.name = d3d.parts[i].name.empty() ? ("部件 " + std::to_string(i + 1)) : d3d.parts[i].name;
+                node.triangle_count = d3d.parts[i].index_count / 3u;
+                d3d.parts[i].tree_node_index = static_cast<int32_t>(i);
+                ui_tree_nodes.push_back(std::move(node));
+            }
+        }
+        tree_collapsed.assign(ui_tree_nodes.size(), 0u);
+        selected_tree_node = -1;
+        hovered_tree_row = -1;
+        hovered_tree_toggle = false;
+        tree_scroll_y = 0.0f;
+        show_tree = (ui_tree_nodes.size() > 1u && vp_width >= static_cast<uint32_t>(Dip(520)));
+        RebuildVisibleTreeRows();
+    }
+
+    void RebuildVisibleTreeRows() {
+        visible_tree_rows.clear();
+        const size_t n = ui_tree_nodes.size();
+        if (n == 0) return;
+        std::vector<std::vector<int32_t>> children(n);
+        std::vector<int32_t> roots;
+        for (size_t i = 0; i < n; ++i) {
+            const int32_t p = ui_tree_nodes[i].parent_index;
+            if (p >= 0 && static_cast<size_t>(p) < n && p != static_cast<int32_t>(i)) {
+                children[static_cast<size_t>(p)].push_back(static_cast<int32_t>(i));
+            } else {
+                roots.push_back(static_cast<int32_t>(i));
+            }
+        }
+        std::function<void(int32_t, int)> dfs = [&](int32_t idx, int depth) {
+            if (depth > 32) return;
+            const bool has_ch = !children[static_cast<size_t>(idx)].empty();
+            const bool coll = static_cast<size_t>(idx) < tree_collapsed.size() && tree_collapsed[static_cast<size_t>(idx)] != 0;
+            visible_tree_rows.push_back({idx, depth, has_ch, coll});
+            if (has_ch && !coll) {
+                for (int32_t child : children[static_cast<size_t>(idx)]) dfs(child, depth + 1);
+            }
+        };
+        for (int32_t r : roots) dfs(r, 0);
+        ClampTreeScroll();
+    }
+
+    void ClampTreeScroll() noexcept {
+        const float hdr_h = static_cast<float>(Dip(36));
+        const float row_h = static_cast<float>(Dip(28));
+        const float view_h = (std::max)(1.0f, static_cast<float>(vp_height) - hdr_h - static_cast<float>(Dip(8)));
+        const float total_h = static_cast<float>(visible_tree_rows.size()) * row_h;
+        const float max_scroll = (std::max)(0.0f, total_h - view_h);
+        tree_scroll_y = (std::clamp)(tree_scroll_y, 0.0f, max_scroll);
+    }
+
+    void SelectTreeNode(int32_t node_idx) {
+        selected_tree_node = node_idx;
+        selected_part_index = -1;
+        selected_parts.assign(d3d.parts.size(), 0);
+        if (node_idx >= 0 && static_cast<size_t>(node_idx) < ui_tree_nodes.size()) {
+            const auto& node = ui_tree_nodes[static_cast<size_t>(node_idx)];
+            if (node.part_index >= 0 && static_cast<size_t>(node.part_index) < selected_parts.size()) {
+                selected_parts[static_cast<size_t>(node.part_index)] = 1;
+                selected_part_index = node.part_index;
+            } else {
+                for (size_t pi = 0; pi < d3d.parts.size(); ++pi) {
+                    int32_t cur = d3d.parts[pi].tree_node_index;
+                    int guard = 0;
+                    while (cur >= 0 && static_cast<size_t>(cur) < ui_tree_nodes.size() && guard++ < 64) {
+                        if (cur == node_idx) {
+                            selected_parts[pi] = 1;
+                            if (selected_part_index < 0) selected_part_index = static_cast<int32_t>(pi);
+                            break;
+                        }
+                        cur = ui_tree_nodes[static_cast<size_t>(cur)].parent_index;
+                    }
+                }
+            }
+        }
+        SyncEscapeState();
+        SendFooter();
+    }
+
+    void RevealPartInTree(int32_t part_idx) {
+        selected_tree_node = -1;
+        if (part_idx < 0 || static_cast<size_t>(part_idx) >= d3d.parts.size()) return;
+        const int32_t node_idx = d3d.parts[static_cast<size_t>(part_idx)].tree_node_index;
+        if (node_idx < 0 || static_cast<size_t>(node_idx) >= ui_tree_nodes.size()) return;
+        selected_tree_node = node_idx;
+        int32_t cur = ui_tree_nodes[static_cast<size_t>(node_idx)].parent_index;
+        int guard = 0;
+        while (cur >= 0 && static_cast<size_t>(cur) < ui_tree_nodes.size() && guard++ < 64) {
+            if (static_cast<size_t>(cur) < tree_collapsed.size()) tree_collapsed[static_cast<size_t>(cur)] = 0u;
+            cur = ui_tree_nodes[static_cast<size_t>(cur)].parent_index;
+        }
+        RebuildVisibleTreeRows();
+        for (size_t i = 0; i < visible_tree_rows.size(); ++i) {
+            if (visible_tree_rows[i].node_index == node_idx) {
+                const float hdr_h = static_cast<float>(Dip(36));
+                const float row_h = static_cast<float>(Dip(28));
+                const float view_h = (std::max)(1.0f, static_cast<float>(vp_height) - hdr_h - static_cast<float>(Dip(8)));
+                const float top = static_cast<float>(i) * row_h;
+                if (top < tree_scroll_y) tree_scroll_y = top;
+                else if (top + row_h > tree_scroll_y + view_h) tree_scroll_y = top + row_h - view_h;
+                ClampTreeScroll();
+                break;
+            }
+        }
+    }
+
+    void DrawTreeOverlay(ID3D11Texture2D* backbuffer) {
+        if (!has_mesh || ui_tree_nodes.empty() || !d2d_ctx || !backbuffer || !font_item || !font_title || !font_small) return;
+        ComPtr<IDXGISurface> surface;
+        if (FAILED(backbuffer->QueryInterface(IID_PPV_ARGS(&surface)))) return;
+        const D2D1_BITMAP_PROPERTIES1 props = D2D1::BitmapProperties1(
+            D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+            96.0f, 96.0f);
+        ComPtr<ID2D1Bitmap1> target;
+        if (FAILED(d2d_ctx->CreateBitmapFromDxgiSurface(surface.Get(), &props, &target))) return;
+
+        d2d_ctx->SetTarget(target.Get());
+        d2d_ctx->BeginDraw();
+
+        const D2D1_COLOR_F panel_bg = dark_theme ? D2D1::ColorF(0x1B1F27, 0.94f) : D2D1::ColorF(0xF7F9FC, 0.94f);
+        const D2D1_COLOR_F border_col = dark_theme ? D2D1::ColorF(0x323A47, 0.9f) : D2D1::ColorF(0xD5DCE8, 0.95f);
+        const D2D1_COLOR_F text_primary = dark_theme ? D2D1::ColorF(0xECEFF4, 1.0f) : D2D1::ColorF(0x1A2230, 1.0f);
+        const D2D1_COLOR_F text_muted = dark_theme ? D2D1::ColorF(0x9AA5B8, 1.0f) : D2D1::ColorF(0x5E6C80, 1.0f);
+        const D2D1_COLOR_F row_hover = dark_theme ? D2D1::ColorF(0xFFFFFF, 0.08f) : D2D1::ColorF(0x1A2230, 0.06f);
+        const D2D1_COLOR_F row_sel = dark_theme ? D2D1::ColorF(0x3B82F6, 0.30f) : D2D1::ColorF(0x2563EB, 0.14f);
+        const D2D1_COLOR_F accent = dark_theme ? D2D1::ColorF(0x60A5FA, 1.0f) : D2D1::ColorF(0x2563EB, 1.0f);
+
+        ComPtr<ID2D1SolidColorBrush> br_bg, br_border, br_text, br_muted, br_hover, br_sel, br_accent;
+        d2d_ctx->CreateSolidColorBrush(panel_bg, &br_bg);
+        d2d_ctx->CreateSolidColorBrush(border_col, &br_border);
+        d2d_ctx->CreateSolidColorBrush(text_primary, &br_text);
+        d2d_ctx->CreateSolidColorBrush(text_muted, &br_muted);
+        d2d_ctx->CreateSolidColorBrush(row_hover, &br_hover);
+        d2d_ctx->CreateSolidColorBrush(row_sel, &br_sel);
+        d2d_ctx->CreateSolidColorBrush(accent, &br_accent);
+
+        const uint32_t panel_w = TreePanelWidth();
+        if (panel_w == 0) {
+            // Collapsed floating pill button at top-left.
+            const D2D1_RECT_F pill = TreePillRect();
+            const float rad = static_cast<float>(Dip(7));
+            d2d_ctx->FillRoundedRectangle(D2D1::RoundedRect(pill, rad, rad), br_bg.Get());
+            if (hovered_tree_toggle) {
+                d2d_ctx->FillRoundedRectangle(D2D1::RoundedRect(pill, rad, rad), br_hover.Get());
+            }
+            d2d_ctx->DrawRoundedRectangle(D2D1::RoundedRect(pill, rad, rad),
+                hovered_tree_toggle ? br_accent.Get() : br_border.Get(), 1.0f);
+            font_small->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            const std::wstring label = L"装配树 (T)";
+            d2d_ctx->DrawTextW(label.data(), static_cast<UINT32>(label.size()), font_small.Get(), pill, br_text.Get());
+            font_small->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        } else {
+            const float pw = static_cast<float>(panel_w);
+            const float ph = static_cast<float>(vp_height);
+            const float hdr_h = static_cast<float>(Dip(36));
+            d2d_ctx->FillRectangle(D2D1::RectF(0.0f, 0.0f, pw, ph), br_bg.Get());
+            d2d_ctx->DrawLine(D2D1::Point2F(pw - 0.5f, 0.0f), D2D1::Point2F(pw - 0.5f, ph), br_border.Get(), 1.0f);
+            d2d_ctx->DrawLine(D2D1::Point2F(0.0f, hdr_h - 0.5f), D2D1::Point2F(pw, hdr_h - 0.5f), br_border.Get(), 1.0f);
+
+            const D2D1_RECT_F close_rc = TreeCloseBtnRect(panel_w);
+            const std::wstring title = L"装配结构 (" + std::to_wstring(d3d.parts.size()) + L")";
+            d2d_ctx->DrawTextW(title.data(), static_cast<UINT32>(title.size()), font_title.Get(),
+                D2D1::RectF(static_cast<float>(Dip(12)), 0.0f, close_rc.left - static_cast<float>(Dip(4)), hdr_h),
+                br_text.Get());
+
+            if (hovered_tree_toggle) {
+                const float r = static_cast<float>(Dip(5));
+                d2d_ctx->FillRoundedRectangle(D2D1::RoundedRect(close_rc, r, r), br_hover.Get());
+            }
+            font_small->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            const wchar_t* close_glyph = L"✕";
+            d2d_ctx->DrawTextW(close_glyph, 1, font_small.Get(), close_rc,
+                hovered_tree_toggle ? br_text.Get() : br_muted.Get());
+            font_small->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+
+            const float list_top = hdr_h + static_cast<float>(Dip(4));
+            const float list_bottom = ph - static_cast<float>(Dip(4));
+            const float row_h = static_cast<float>(Dip(28));
+            const float indent_px = static_cast<float>(Dip(14));
+            const float left_pad = static_cast<float>(Dip(8));
+            const float arrow_w = static_cast<float>(Dip(16));
+
+            d2d_ctx->PushAxisAlignedClip(D2D1::RectF(0.0f, list_top, pw - 1.0f, list_bottom), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            for (size_t i = 0; i < visible_tree_rows.size(); ++i) {
+                const float y = list_top + static_cast<float>(i) * row_h - tree_scroll_y;
+                if (y + row_h < list_top) continue;
+                if (y > list_bottom) break;
+
+                const auto& row = visible_tree_rows[i];
+                const bool is_sel = (row.node_index == selected_tree_node);
+                const bool is_hov = (static_cast<int>(i) == hovered_tree_row);
+                const D2D1_RECT_F row_rc = D2D1::RectF(static_cast<float>(Dip(4)), y + 1.0f, pw - static_cast<float>(Dip(8)), y + row_h - 1.0f);
+                const float rr = static_cast<float>(Dip(5));
+                if (is_sel) {
+                    d2d_ctx->FillRoundedRectangle(D2D1::RoundedRect(row_rc, rr, rr), br_sel.Get());
+                    d2d_ctx->FillRoundedRectangle(D2D1::RoundedRect(
+                        D2D1::RectF(row_rc.left, row_rc.top + static_cast<float>(Dip(5)),
+                                    row_rc.left + static_cast<float>(Dip(3)), row_rc.bottom - static_cast<float>(Dip(5))),
+                        1.5f, 1.5f), br_accent.Get());
+                } else if (is_hov) {
+                    d2d_ctx->FillRoundedRectangle(D2D1::RoundedRect(row_rc, rr, rr), br_hover.Get());
+                }
+
+                const float x0 = left_pad + static_cast<float>((std::min)(row.depth, 8)) * indent_px;
+                if (row.has_children) {
+                    font_small->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                    const wchar_t* glyph = row.collapsed ? L"▸" : L"▾";
+                    d2d_ctx->DrawTextW(glyph, 1, font_small.Get(),
+                        D2D1::RectF(x0, y, x0 + arrow_w, y + row_h), br_muted.Get());
+                    font_small->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+                } else {
+                    const float cx = x0 + arrow_w * 0.5f;
+                    const float cy = y + row_h * 0.5f;
+                    const float dot_r = static_cast<float>(Dip(2));
+                    d2d_ctx->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), dot_r, dot_r),
+                        is_sel ? br_accent.Get() : br_muted.Get());
+                }
+
+                const std::wstring name = Utf8ToWideStr(ui_tree_nodes[static_cast<size_t>(row.node_index)].name);
+                const D2D1_RECT_F text_rc = D2D1::RectF(x0 + arrow_w + static_cast<float>(Dip(2)), y,
+                    pw - static_cast<float>(Dip(12)), y + row_h);
+                d2d_ctx->DrawTextW(name.data(), static_cast<UINT32>(name.size()), font_item.Get(),
+                    text_rc, is_sel ? br_text.Get() : (row.has_children ? br_text.Get() : br_muted.Get()));
+            }
+            d2d_ctx->PopAxisAlignedClip();
+
+            // Subtle scrollbar thumb when content overflows.
+            const float view_h = (std::max)(1.0f, list_bottom - list_top);
+            const float total_h = static_cast<float>(visible_tree_rows.size()) * row_h;
+            if (total_h > view_h + 1.0f) {
+                const float thumb_h = (std::max)(static_cast<float>(Dip(24)), view_h * (view_h / total_h));
+                const float ratio = tree_scroll_y / (total_h - view_h);
+                const float thumb_y = list_top + ratio * (view_h - thumb_h);
+                const float sb_w = static_cast<float>(Dip(3));
+                d2d_ctx->FillRoundedRectangle(D2D1::RoundedRect(
+                    D2D1::RectF(pw - sb_w - 3.0f, thumb_y, pw - 3.0f, thumb_y + thumb_h),
+                    sb_w * 0.5f, sb_w * 0.5f), br_muted.Get());
+            }
+        }
+
+        d2d_ctx->EndDraw();
+        d2d_ctx->SetTarget(nullptr);
+    }
+
+    void GetNavCubeRect(int& out_x, int& out_y, int& out_size) const noexcept {
+        const int base = (vp_width < 420u || vp_height < 320u) ? 96 : 128;
+        out_size = Dip(base);
+        const int margin = Dip(10);
+        out_x = static_cast<int>(vp_width) - out_size - margin;
+        out_y = margin;
+    }
+
+    static float WrapAngleDiff(float target, float current) noexcept {
+        constexpr float kPi = 3.14159265f;
+        float d = std::fmod(target - current, 2.0f * kPi);
+        if (d > kPi) d -= 2.0f * kPi;
+        if (d < -kPi) d += 2.0f * kPi;
+        return d;
+    }
+
+    void AnimateCameraTo(float target_yaw, float target_pitch) noexcept {
+        cam_target_yaw = target_yaw;
+        cam_target_pitch = (std::clamp)(target_pitch, -1.54f, 1.54f);
+        animating_camera = true;
+    }
+
+    void SwitchPlaneView(int plane_kind) noexcept {
+        constexpr float kPi = 3.14159265f;
+        if (plane_kind == 0) {
+            const bool already_top = (std::fabs(camera.pitch - 1.54f) < 0.15f);
+            AnimateCameraTo(-kPi * 0.5f, already_top ? -1.54f : 1.54f);
+        } else if (plane_kind == 1) {
+            const bool already_front = (std::fabs(camera.pitch) < 0.15f && std::fabs(WrapAngleDiff(-kPi * 0.5f, camera.yaw)) < 0.2f);
+            AnimateCameraTo(already_front ? (kPi * 0.5f) : (-kPi * 0.5f), 0.0f);
+        } else if (plane_kind == 2) {
+            const bool already_right = (std::fabs(camera.pitch) < 0.15f && std::fabs(WrapAngleDiff(0.0f, camera.yaw)) < 0.2f);
+            AnimateCameraTo(already_right ? kPi : 0.0f, 0.0f);
+        }
+    }
+
+    bool RecreateTargets(uint32_t w, uint32_t h) {
+        w = (std::clamp)(w, 16u, 8192u);
+        h = (std::clamp)(h, 16u, 8192u);
+        if (!swap_chain || !d3d.device) return false;
+        vp_width = w;
+        vp_height = h;
+        msaa_rt.Reset();
+        msaa_rtv.Reset();
+        msaa_dsv.Reset();
+        pick_tex.Reset();
+        pick_rtv.Reset();
+        pick_dsv.Reset();
+        d3d.ctx->OMSetRenderTargets(0, nullptr, nullptr);
+        d3d.ctx->Flush();
+
+        if (FAILED(swap_chain->ResizeBuffers(0, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, 0))) {
+            return false;
+        }
+
+        D3D11_TEXTURE2D_DESC rt_desc{};
+        rt_desc.Width = w;
+        rt_desc.Height = h;
+        rt_desc.MipLevels = 1;
+        rt_desc.ArraySize = 1;
+        rt_desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        rt_desc.SampleDesc.Count = msaa_count;
+        rt_desc.SampleDesc.Quality = msaa_quality;
+        rt_desc.Usage = D3D11_USAGE_DEFAULT;
+        rt_desc.BindFlags = D3D11_BIND_RENDER_TARGET;
+        if (FAILED(d3d.device->CreateTexture2D(&rt_desc, nullptr, &msaa_rt)) ||
+            FAILED(d3d.device->CreateRenderTargetView(msaa_rt.Get(), nullptr, &msaa_rtv))) {
+            return false;
+        }
+
+        D3D11_TEXTURE2D_DESC depth_desc = rt_desc;
+        depth_desc.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+        depth_desc.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+        ComPtr<ID3D11Texture2D> depth_tex;
+        if (FAILED(d3d.device->CreateTexture2D(&depth_desc, nullptr, &depth_tex)) ||
+            FAILED(d3d.device->CreateDepthStencilView(depth_tex.Get(), nullptr, &msaa_dsv))) {
+            return false;
+        }
+
+        D3D11_TEXTURE2D_DESC p_desc{};
+        p_desc.Width = w;
+        p_desc.Height = h;
+        p_desc.MipLevels = 1;
+        p_desc.ArraySize = 1;
+        p_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        p_desc.SampleDesc.Count = 1;
+        p_desc.Usage = D3D11_USAGE_DEFAULT;
+        p_desc.BindFlags = D3D11_BIND_RENDER_TARGET;
+        if (SUCCEEDED(d3d.device->CreateTexture2D(&p_desc, nullptr, &pick_tex))) {
+            d3d.device->CreateRenderTargetView(pick_tex.Get(), nullptr, &pick_rtv);
+        }
+        p_desc.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+        p_desc.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+        ComPtr<ID3D11Texture2D> p_depth;
+        if (SUCCEEDED(d3d.device->CreateTexture2D(&p_desc, nullptr, &p_depth))) {
+            d3d.device->CreateDepthStencilView(p_depth.Get(), nullptr, &pick_dsv);
+        }
+        if (!pick_stage) {
+            D3D11_TEXTURE2D_DESC st_desc{};
+            st_desc.Width = 1;
+            st_desc.Height = 1;
+            st_desc.MipLevels = 1;
+            st_desc.ArraySize = 1;
+            st_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            st_desc.SampleDesc.Count = 1;
+            st_desc.Usage = D3D11_USAGE_STAGING;
+            st_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            d3d.device->CreateTexture2D(&st_desc, nullptr, &pick_stage);
+        }
+        return true;
+    }
+
+    int32_t PickPartAtPixel(int px, int py) {
+        if (!has_mesh || !d3d.device || !d3d.ctx || !pick_rtv || !pick_dsv || !pick_stage || !pick_tex) return -1;
+        if (px < 0 || py < 0 || static_cast<uint32_t>(px) >= vp_width || static_cast<uint32_t>(py) >= vp_height) return -1;
+
+        const float clear_zero[4] = {0, 0, 0, 0};
+        d3d.ctx->ClearRenderTargetView(pick_rtv.Get(), clear_zero);
+        d3d.ctx->ClearDepthStencilView(pick_dsv.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0);
+
+        const uint32_t vp_left = TreePanelWidth();
+        if (static_cast<uint32_t>(px) < vp_left) return -1;
+        const uint32_t scene_w = (std::max)(1u, vp_width - vp_left);
+        D3D11_VIEWPORT vp{static_cast<float>(vp_left), 0.0f, static_cast<float>(scene_w), static_cast<float>(vp_height), 0.0f, 1.0f};
+        d3d.ctx->RSSetViewports(1, &vp);
+        ID3D11RenderTargetView* prtv = pick_rtv.Get();
+        d3d.ctx->OMSetRenderTargets(1, &prtv, pick_dsv.Get());
+        d3d.ctx->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFFu);
+        d3d.ctx->OMSetDepthStencilState(d3d.ds_enabled.Get(), 0);
+        d3d.ctx->RSSetState(d3d.rs_solid.Get());
+
+        const float clamped_explode = (std::clamp)(explode_factor, 0.0f, 1.0f);
+        const CameraFrame frame = camera.BuildFrame(
+            static_cast<float>(scene_w) / static_cast<float>((std::max)(1u, vp_height)),
+            model_radius, clamped_explode, ortho_mode);
+        const bool exploded = clamped_explode > 1e-4f && d3d.parts.size() > 1u;
+        const float explode_scale = clamped_explode * model_radius * 1.15f;
+
+        d3d.ctx->IASetInputLayout(d3d.mesh_layout.Get());
+        const UINT stride = sizeof(CadVertex);
+        const UINT offset = 0;
+        ID3D11Buffer* vb = d3d.mesh_vb.Get();
+        d3d.ctx->IASetVertexBuffers(0, 1, &vb, &stride, &offset);
+        d3d.ctx->IASetIndexBuffer(d3d.mesh_ib.Get(), DXGI_FORMAT_R32_UINT, 0);
+        d3d.ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        d3d.ctx->VSSetShader(d3d.mesh_vs.Get(), nullptr, 0);
+        d3d.ctx->PSSetShader(d3d.pick_ps.Get(), nullptr, 0);
+        ID3D11Buffer* cbs[] = {d3d.scene_cb.Get()};
+        d3d.ctx->VSSetConstantBuffers(0, 1, cbs);
+        d3d.ctx->PSSetConstantBuffers(0, 1, cbs);
+
+        for (size_t i = 0; i < d3d.parts.size(); ++i) {
+            const auto& part = d3d.parts[i];
+            if (part.index_count == 0) continue;
+            const uint32_t id = static_cast<uint32_t>(i + 1u);
+            const XMFLOAT4 id_col{
+                static_cast<float>(id & 0xFFu) / 255.0f,
+                static_cast<float>((id >> 8u) & 0xFFu) / 255.0f,
+                static_cast<float>((id >> 16u) & 0xFFu) / 255.0f,
+                1.0f,
+            };
+            UploadPartConstants(d3d, frame, ComputePartWorld(part, exploded, explode_scale), 0.0f, id_col);
+            d3d.ctx->DrawIndexed(part.index_count, part.index_start, 0);
+        }
+
+        D3D11_BOX box{static_cast<UINT>(px), static_cast<UINT>(py), 0u, static_cast<UINT>(px + 1), static_cast<UINT>(py + 1), 1u};
+        d3d.ctx->CopySubresourceRegion(pick_stage.Get(), 0, 0, 0, 0, pick_tex.Get(), 0, &box);
+
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(d3d.ctx->Map(pick_stage.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return -1;
+        const auto* px_bytes = static_cast<const uint8_t*>(mapped.pData);
+        const uint32_t picked_id = static_cast<uint32_t>(px_bytes[0]) |
+            (static_cast<uint32_t>(px_bytes[1]) << 8u) |
+            (static_cast<uint32_t>(px_bytes[2]) << 16u);
+        d3d.ctx->Unmap(pick_stage.Get(), 0);
+        if (picked_id == 0 || picked_id > d3d.parts.size()) return -1;
+        return static_cast<int32_t>(picked_id - 1u);
+    }
+
+    bool RenderFrame(bool vsync) {
+        if (!msaa_rt || !msaa_rtv || !msaa_dsv || !swap_chain) return true;
+        const uint32_t vp_left = TreePanelWidth();
+        if (has_mesh) {
+            DrawFrame(d3d, msaa_rtv.Get(), msaa_dsv.Get(), vp_width, vp_height,
+                camera, model_radius, wireframe, show_edges, explode_factor, &selected_parts,
+                dark_theme, ortho_mode, vp_left);
+            int cx = 0, cy = 0, csize = 0;
+            GetNavCubeRect(cx, cy, csize);
+            if (cx >= static_cast<int>(vp_left) && cy >= 0) {
+                DrawNavCube(d3d, nav_cube, msaa_rtv.Get(), msaa_dsv.Get(), cx, cy, csize, camera, nav_hovered_face);
+            }
+        } else {
+            const float clear_color[4] = {
+                dark_theme ? 0.11f : 0.88f,
+                dark_theme ? 0.12f : 0.91f,
+                dark_theme ? 0.15f : 0.95f,
+                1.0f
+            };
+            d3d.ctx->ClearRenderTargetView(msaa_rtv.Get(), clear_color);
+        }
+
+        ComPtr<ID3D11Texture2D> backbuffer;
+        if (SUCCEEDED(swap_chain->GetBuffer(0, IID_PPV_ARGS(&backbuffer)))) {
+            if (msaa_count > 1) {
+                d3d.ctx->ResolveSubresource(backbuffer.Get(), 0, msaa_rt.Get(), 0, DXGI_FORMAT_B8G8R8A8_UNORM);
+            } else {
+                d3d.ctx->CopyResource(backbuffer.Get(), msaa_rt.Get());
+            }
+            DrawTreeOverlay(backbuffer.Get());
+        }
+        const HRESULT hr = swap_chain->Present(vsync ? 1u : 0u, 0u);
+        return hr != DXGI_ERROR_DEVICE_REMOVED && hr != DXGI_ERROR_DEVICE_RESET;
+    }
+
+    static bool RectContains(const D2D1_RECT_F& r, float x, float y) noexcept {
+        return x >= r.left && x < r.right && y >= r.top && y < r.bottom;
+    }
+
+    bool HandlePointer(const VpPointerPayload& ev) {
+        bool dirty = false;
+        const uint32_t panel_w = TreePanelWidth();
+        const bool in_tree_panel = (panel_w > 0u) && (ev.x >= 0.0f && ev.x < static_cast<float>(panel_w));
+        const bool in_collapsed_pill = (panel_w == 0u) && has_mesh && !ui_tree_nodes.empty() &&
+            RectContains(TreePillRect(), ev.x, ev.y);
+
+        switch (ev.kind) {
+            case PULSE_VIEWPORT_POINTER_DBLCLK:
+                if (in_tree_panel || in_collapsed_pill) break;
+                if (has_mesh && ev.button == PULSE_VIEWPORT_BUTTON_LEFT) {
+                    animating_camera = false;
+                    camera.FitBounds(bounds, explode_factor);
+                    dirty = true;
+                }
+                break;
+            case PULSE_VIEWPORT_POINTER_DOWN:
+                down_x = last_x = ev.x;
+                down_y = last_y = ev.y;
+                total_drag_px = 0.0f;
+                if (ev.button == PULSE_VIEWPORT_BUTTON_LEFT) {
+                    if (in_collapsed_pill) {
+                        show_tree = true;
+                        hovered_tree_toggle = false;
+                        hovered_tree_row = -1;
+                        return true;
+                    }
+                    if (in_tree_panel) {
+                        if (RectContains(TreeCloseBtnRect(panel_w), ev.x, ev.y)) {
+                            show_tree = false;
+                            hovered_tree_toggle = false;
+                            hovered_tree_row = -1;
+                            return true;
+                        }
+                        const float hdr_h = static_cast<float>(Dip(36));
+                        const float list_top = hdr_h + static_cast<float>(Dip(4));
+                        const float row_h = static_cast<float>(Dip(28));
+                        if (ev.y >= list_top) {
+                            const int idx = static_cast<int>(std::floor((ev.y - list_top + tree_scroll_y) / row_h));
+                            if (idx >= 0 && static_cast<size_t>(idx) < visible_tree_rows.size()) {
+                                const auto& row = visible_tree_rows[static_cast<size_t>(idx)];
+                                const float arrow_left = static_cast<float>(Dip(8)) +
+                                    static_cast<float>((std::min)(row.depth, 8)) * static_cast<float>(Dip(14));
+                                const float arrow_right = arrow_left + static_cast<float>(Dip(18));
+                                if (row.has_children && ev.x >= arrow_left - 4.0f && ev.x <= arrow_right) {
+                                    tree_collapsed[static_cast<size_t>(row.node_index)] = row.collapsed ? 0u : 1u;
+                                    RebuildVisibleTreeRows();
+                                } else {
+                                    SelectTreeNode(row.node_index);
+                                }
+                                return true;
+                            }
+                        }
+                        return false;
+                    }
+                    dragging_pan = false;
+                    dragging_orbit = false;
+                    if ((ev.modifiers & PULSE_VIEWPORT_MOD_SHIFT) != 0) {
+                        dragging_pan = true;
+                        SendCursorIfChanged(PULSE_VIEWPORT_CURSOR_SIZEALL);
+                    } else {
+                        dragging_orbit = true;
+                    }
+                } else if (ev.button == PULSE_VIEWPORT_BUTTON_RIGHT || ev.button == PULSE_VIEWPORT_BUTTON_MIDDLE) {
+                    if (in_tree_panel || in_collapsed_pill) break;
+                    dragging_orbit = false;
+                    dragging_pan = true;
+                }
+                break;
+            case PULSE_VIEWPORT_POINTER_UP:
+                if (ev.button == PULSE_VIEWPORT_BUTTON_LEFT) {
+                    const bool was_click = dragging_orbit && total_drag_px <= 4.5f;
+                    dragging_orbit = false;
+                    dragging_pan = false;
+                    SendCursorIfChanged(nav_hovered_face >= 0 ? PULSE_VIEWPORT_CURSOR_HAND : PULSE_VIEWPORT_CURSOR_ARROW);
+                    if (was_click && has_mesh && !in_tree_panel && !in_collapsed_pill) {
+                        int cx = 0, cy = 0, csize = 0;
+                        GetNavCubeRect(cx, cy, csize);
+                        const NavCubeHit nh = HitTestNavCube(
+                            static_cast<int>(std::lround(ev.x)), static_cast<int>(std::lround(ev.y)),
+                            cx, cy, csize, camera);
+                        if (nh.hit) {
+                            AnimateCameraTo(nh.target_yaw, nh.target_pitch);
+                            dirty = true;
+                        } else {
+                            const int32_t picked = PickPartAtPixel(
+                                static_cast<int>(std::lround(ev.x)), static_cast<int>(std::lround(ev.y)));
+                            selected_parts.assign(d3d.parts.size(), 0);
+                            selected_part_index = picked;
+                            if (picked >= 0 && static_cast<size_t>(picked) < selected_parts.size()) {
+                                selected_parts[static_cast<size_t>(picked)] = 1;
+                            }
+                            RevealPartInTree(picked);
+                            SyncEscapeState();
+                            SendFooter();
+                            dirty = true;
+                        }
+                    }
+                } else if (ev.button == PULSE_VIEWPORT_BUTTON_RIGHT || ev.button == PULSE_VIEWPORT_BUTTON_MIDDLE) {
+                    dragging_pan = false;
+                    SendCursorIfChanged(nav_hovered_face >= 0 ? PULSE_VIEWPORT_CURSOR_HAND : PULSE_VIEWPORT_CURSOR_ARROW);
+                }
+                break;
+            case PULSE_VIEWPORT_POINTER_MOVE: {
+                const float dx = ev.x - last_x;
+                const float dy = ev.y - last_y;
+                total_drag_px += std::fabs(dx) + std::fabs(dy);
+                last_x = ev.x;
+                last_y = ev.y;
+                if (dragging_orbit && (ev.modifiers & PULSE_VIEWPORT_MOD_LBUTTON) == 0) {
+                    dragging_orbit = false;
+                }
+                if (dragging_pan && (ev.modifiers & (PULSE_VIEWPORT_MOD_LBUTTON | PULSE_VIEWPORT_MOD_RBUTTON | PULSE_VIEWPORT_MOD_MBUTTON)) == 0) {
+                    dragging_pan = false;
+                }
+                if (dragging_orbit && has_mesh) {
+                    animating_camera = false;
+                    camera.yaw -= dx * 0.008f;
+                    camera.pitch = (std::clamp)(camera.pitch + dy * 0.008f, -1.54f, 1.54f);
+                    dirty = true;
+                } else if (dragging_pan && has_mesh) {
+                    using namespace DirectX;
+                    if (total_drag_px > 4.0f) SendCursorIfChanged(PULSE_VIEWPORT_CURSOR_SIZEALL);
+                    const float cp = std::cos(camera.pitch);
+                    const float sp = std::sin(camera.pitch);
+                    const float cy = std::cos(camera.yaw);
+                    const float sy = std::sin(camera.yaw);
+                    const XMVECTOR view_dir = XMVector3Normalize(XMVectorSet(cp * cy, cp * sy, sp, 0.0f));
+                    const XMVECTOR up = XMVectorSet(0.0f, 0.0f, 1.0f, 0.0f);
+                    const XMVECTOR right_dir = XMVector3Normalize(XMVector3Cross(up, view_dir));
+                    const XMVECTOR cam_up = XMVector3Normalize(XMVector3Cross(view_dir, right_dir));
+                    const float world_h = 2.0f * camera.distance * std::tan(XMConvertToRadians(38.0f) * 0.5f);
+                    const float scale = world_h / (std::max)(1.0f, static_cast<float>(vp_height));
+                    XMVECTOR tgt = XMLoadFloat3(&camera.target);
+                    tgt = XMVectorAdd(tgt, XMVectorScale(right_dir, -dx * scale));
+                    tgt = XMVectorAdd(tgt, XMVectorScale(cam_up, dy * scale));
+                    XMStoreFloat3(&camera.target, tgt);
+                    dirty = true;
+                } else if (has_mesh) {
+                    bool next_toggle_hover = false;
+                    int next_row_hover = -1;
+                    if (in_collapsed_pill) {
+                        next_toggle_hover = true;
+                    } else if (in_tree_panel) {
+                        if (RectContains(TreeCloseBtnRect(panel_w), ev.x, ev.y)) {
+                            next_toggle_hover = true;
+                        } else {
+                            const float list_top = static_cast<float>(Dip(36)) + static_cast<float>(Dip(4));
+                            const float row_h = static_cast<float>(Dip(28));
+                            if (ev.y >= list_top) {
+                                const int idx = static_cast<int>(std::floor((ev.y - list_top + tree_scroll_y) / row_h));
+                                if (idx >= 0 && static_cast<size_t>(idx) < visible_tree_rows.size()) next_row_hover = idx;
+                            }
+                        }
+                    }
+                    if (next_toggle_hover != hovered_tree_toggle || next_row_hover != hovered_tree_row) {
+                        hovered_tree_toggle = next_toggle_hover;
+                        hovered_tree_row = next_row_hover;
+                        dirty = true;
+                    }
+                    if (in_tree_panel || in_collapsed_pill) {
+                        SendCursorIfChanged((next_toggle_hover || next_row_hover >= 0) ? PULSE_VIEWPORT_CURSOR_HAND : PULSE_VIEWPORT_CURSOR_ARROW);
+                        if (nav_hovered_face >= 0) { nav_hovered_face = -1; dirty = true; }
+                    } else {
+                        int cx = 0, cy = 0, csize = 0;
+                        GetNavCubeRect(cx, cy, csize);
+                        const NavCubeHit nh = HitTestNavCube(
+                            static_cast<int>(std::lround(ev.x)), static_cast<int>(std::lround(ev.y)),
+                            cx, cy, csize, camera);
+                        const int next_hover = nh.hit ? nh.face : -1;
+                        SendCursorIfChanged(next_hover >= 0 ? PULSE_VIEWPORT_CURSOR_HAND : PULSE_VIEWPORT_CURSOR_ARROW);
+                        if (next_hover != nav_hovered_face) {
+                            nav_hovered_face = next_hover;
+                            dirty = true;
+                        }
+                    }
+                }
+                break;
+            }
+            case PULSE_VIEWPORT_POINTER_WHEEL:
+                if (has_mesh && ev.wheel_delta != 0) {
+                    if (in_tree_panel) {
+                        const float steps = static_cast<float>(ev.wheel_delta) / 120.0f;
+                        tree_scroll_y -= steps * static_cast<float>(Dip(28)) * 2.5f;
+                        ClampTreeScroll();
+                        dirty = true;
+                    } else {
+                        const float factor = ev.wheel_delta > 0 ? 0.88f : 1.136f;
+                        camera.distance = (std::clamp)(camera.distance * factor, model_radius * 0.2f, model_radius * 40.0f);
+                        dirty = true;
+                    }
+                }
+                break;
+            case PULSE_VIEWPORT_POINTER_LEAVE:
+                if (!dragging_orbit && !dragging_pan) {
+                    SendCursorIfChanged(PULSE_VIEWPORT_CURSOR_ARROW);
+                    if (nav_hovered_face >= 0 || hovered_tree_row >= 0 || hovered_tree_toggle) {
+                        nav_hovered_face = -1;
+                        hovered_tree_row = -1;
+                        hovered_tree_toggle = false;
+                        dirty = true;
+                    }
+                }
+                break;
+            case PULSE_VIEWPORT_POINTER_CANCEL:
+                dragging_orbit = false;
+                dragging_pan = false;
+                SendCursorIfChanged(PULSE_VIEWPORT_CURSOR_ARROW);
+                break;
+            default:
+                break;
+        }
+        return dirty;
+    }
+
+    bool HandleKey(const VpKeyPayload& ev) {
+        if (!has_mesh || ev.kind != PULSE_VIEWPORT_KEY_DOWN) return false;
+        constexpr float kPi = 3.14159265f;
+        const uint32_t wp = ev.vk;
+
+        if (wp == 'X' || wp == 'Y' || wp == 'Z') {
+            const ULONGLONG now = GetTickCount64();
+            const wchar_t cur = static_cast<wchar_t>(wp);
+            if (pending_axis_key != 0 && pending_axis_key != cur && (now - pending_axis_tick) <= 900ull) {
+                const wchar_t a = (std::min)(pending_axis_key, cur);
+                const wchar_t b = (std::max)(pending_axis_key, cur);
+                pending_axis_key = 0;
+                if (a == L'X' && b == L'Y') SwitchPlaneView(0);
+                else if (a == L'X' && b == L'Z') SwitchPlaneView(1);
+                else if (a == L'Y' && b == L'Z') SwitchPlaneView(2);
+                return true;
+            }
+            pending_axis_key = cur;
+            pending_axis_tick = now;
+            return false;
+        }
+        pending_axis_key = 0;
+
+        if (wp == VK_ESCAPE) {
+            bool changed = false;
+            if (selected_part_index >= 0 || selected_tree_node >= 0) {
+                selected_parts.assign(d3d.parts.size(), 0);
+                selected_part_index = -1;
+                selected_tree_node = -1;
+                changed = true;
+            }
+            if (explode_factor > 0.02f || (animating_explode && explode_target > 0.02f)) {
+                explode_target = 0.0f;
+                animating_explode = true;
+                changed = true;
+            }
+            if (changed) {
+                SyncEscapeState();
+                SendFooter();
+            }
+            return changed;
+        }
+        if (wp == 'T') {
+            if (!ui_tree_nodes.empty()) {
+                show_tree = !show_tree;
+                hovered_tree_row = -1;
+                hovered_tree_toggle = false;
+                return true;
+            }
+            return false;
+        }
+        if (wp == 'P') {
+            ortho_mode = !ortho_mode;
+            SendFooter();
+            return true;
+        }
+        if (wp == 'R') {
+            animating_camera = false;
+            camera.FitBounds(bounds, explode_factor);
+            return true;
+        }
+        if (wp == '0' || wp == '7' || wp == VK_NUMPAD0 || wp == VK_NUMPAD7) { AnimateCameraTo(0.68f, 0.46f); return true; }
+        if (wp == '1' || wp == VK_NUMPAD1) { AnimateCameraTo(-kPi * 0.5f, 0.0f); return true; }
+        if (wp == '2' || wp == VK_NUMPAD2) { AnimateCameraTo( kPi * 0.5f, 0.0f); return true; }
+        if (wp == '3' || wp == VK_NUMPAD3) { AnimateCameraTo( 0.0f,       0.0f); return true; }
+        if (wp == '4' || wp == VK_NUMPAD4) { AnimateCameraTo( kPi,        0.0f); return true; }
+        if (wp == '5' || wp == VK_NUMPAD5) { AnimateCameraTo(-kPi * 0.5f,  1.54f); return true; }
+        if (wp == '6' || wp == VK_NUMPAD6) { AnimateCameraTo(-kPi * 0.5f, -1.54f); return true; }
+        if (wp == 'W') { wireframe = !wireframe; SendFooter(); return true; }
+        if (wp == 'E') { show_edges = !show_edges; return true; }
+        if (wp == 'B') {
+            explode_target = (explode_factor < 0.05f) ? 0.65f : 0.0f;
+            animating_explode = true;
+            SyncEscapeState();
+            return true;
+        }
+        if (wp == VK_OEM_PLUS || wp == VK_ADD) {
+            animating_explode = false;
+            explode_factor = (std::clamp)(explode_factor + 0.1f, 0.0f, 1.0f);
+            explode_target = explode_factor;
+            SyncEscapeState();
+            SendFooter();
+            return true;
+        }
+        if (wp == VK_OEM_MINUS || wp == VK_SUBTRACT) {
+            animating_explode = false;
+            explode_factor = (std::clamp)(explode_factor - 0.1f, 0.0f, 1.0f);
+            explode_target = explode_factor;
+            SyncEscapeState();
+            SendFooter();
+            return true;
+        }
+        return false;
+    }
+
+    bool StepAnimations() {
+        bool dirty = false;
+        if (animating_camera) {
+            const float dyaw = WrapAngleDiff(cam_target_yaw, camera.yaw);
+            const float dpitch = cam_target_pitch - camera.pitch;
+            if (std::fabs(dyaw) < 0.004f && std::fabs(dpitch) < 0.004f) {
+                camera.yaw = cam_target_yaw;
+                camera.pitch = cam_target_pitch;
+                animating_camera = false;
+            } else {
+                camera.yaw += dyaw * 0.24f;
+                camera.pitch += dpitch * 0.24f;
+            }
+            dirty = true;
+        }
+        if (animating_explode) {
+            const float diff = explode_target - explode_factor;
+            if (std::fabs(diff) < 0.008f) {
+                explode_factor = explode_target;
+                animating_explode = false;
+                SyncEscapeState();
+                SendFooter();
+            } else {
+                explode_factor += diff * 0.22f;
+            }
+            dirty = true;
+        }
+        return dirty;
+    }
+};
+
+} // namespace
+
+int RunDirectCompositionViewport(
+    uint64_t pipe_in_handle,
+    uint64_t pipe_out_handle,
+    uint32_t init_width,
+    uint32_t init_height,
+    float init_dpi_scale,
+    bool init_dark_theme,
+    CadLoadFn loader) {
+    HANDLE pipe_in = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(pipe_in_handle));
+    HANDLE pipe_out = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(pipe_out_handle));
+    if (!pipe_in || pipe_in == INVALID_HANDLE_VALUE || !pipe_out || pipe_out == INVALID_HANDLE_VALUE || !loader) {
+        return 2;
+    }
+
+    DCompViewportRunner runner;
+    runner.pipe_in = pipe_in;
+    runner.pipe_out = pipe_out;
+    runner.vp_width = (std::clamp)(init_width, 16u, 8192u);
+    runner.vp_height = (std::clamp)(init_height, 16u, 8192u);
+    runner.dpi_scale = (std::clamp)(init_dpi_scale, 0.5f, 4.0f);
+    runner.dark_theme = init_dark_theme;
+
+    std::string error;
+    if (!CreateDevice(runner.d3d.device, runner.d3d.ctx, error) ||
+        !InitPipelineStates(runner.d3d, error)) {
+        runner.SendStatus(0, PULSE_VIEWPORT_FAILED, error);
+        return 10;
+    }
+
+    ComPtr<IDXGIDevice> dxgi_device;
+    ComPtr<IDXGIAdapter> adapter;
+    ComPtr<IDXGIFactoryMedia> media_factory;
+    if (FAILED(runner.d3d.device.As(&dxgi_device)) ||
+        FAILED(dxgi_device->GetAdapter(&adapter)) ||
+        FAILED(adapter->GetParent(IID_PPV_ARGS(&media_factory)))) {
+        runner.SendStatus(0, PULSE_VIEWPORT_FAILED, "DXGI media factory unavailable.");
+        return 11;
+    }
+
+    if (FAILED(DCompositionCreateSurfaceHandle(COMPOSITIONOBJECT_ALL_ACCESS, nullptr, &runner.dcomp_surface)) ||
+        !runner.dcomp_surface) {
+        runner.SendStatus(0, PULSE_VIEWPORT_FAILED, "DCompositionCreateSurfaceHandle failed.");
+        return 12;
+    }
+
+    DXGI_SWAP_CHAIN_DESC1 sc_desc{};
+    sc_desc.Width = runner.vp_width;
+    sc_desc.Height = runner.vp_height;
+    sc_desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    sc_desc.SampleDesc.Count = 1;
+    sc_desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    sc_desc.BufferCount = 2;
+    sc_desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+    sc_desc.Scaling = DXGI_SCALING_STRETCH;
+    sc_desc.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
+
+    if (FAILED(media_factory->CreateSwapChainForCompositionSurfaceHandle(
+            runner.d3d.device.Get(), runner.dcomp_surface, &sc_desc, nullptr, &runner.swap_chain))) {
+        runner.SendStatus(0, PULSE_VIEWPORT_FAILED, "CreateSwapChainForCompositionSurfaceHandle failed.");
+        return 13;
+    }
+
+    QueryBestMsaa(runner.d3d.device.Get(), DXGI_FORMAT_B8G8R8A8_UNORM, runner.msaa_count, runner.msaa_quality);
+    InitNavCube(runner.d3d.device.Get(), runner.nav_cube);
+    runner.InitD2D();
+    if (!runner.RecreateTargets(runner.vp_width, runner.vp_height)) {
+        runner.SendStatus(0, PULSE_VIEWPORT_FAILED, "Failed to allocate D3D11 viewport targets.");
+        return 14;
+    }
+
+    runner.RenderFrame(false);
+    VpSurfacePayload surf{
+        static_cast<uint64_t>(reinterpret_cast<uintptr_t>(runner.dcomp_surface)),
+        runner.vp_width, runner.vp_height
+    };
+    if (!runner.SendEvent(VpEvtKind::SurfaceAttached, &surf, sizeof(surf))) {
+        return 15;
+    }
+
+    // Background loader thread: loads CAD files off the render thread and discards stale generations.
+    std::thread load_thread([&]() {
+        for (;;) {
+            uint64_t gen = 0;
+            std::filesystem::path path;
+            {
+                std::unique_lock lock(runner.load_mutex);
+                runner.load_cv.wait(lock, [&]() {
+                    return runner.stop_requested.load(std::memory_order_acquire) || runner.has_load_job;
+                });
+                if (runner.stop_requested.load(std::memory_order_acquire)) break;
+                gen = runner.load_job_gen;
+                path = std::move(runner.load_job_path);
+                runner.has_load_job = false;
+            }
+            if (gen != runner.latest_generation.load(std::memory_order_acquire)) continue;
+
+            LoadedMeshResult res{};
+            res.generation = gen;
+            res.status = loader(path, res.mesh, res.error);
+            if (gen != runner.latest_generation.load(std::memory_order_acquire)) continue;
+
+            {
+                std::lock_guard lock(runner.queue_mutex);
+                runner.loaded_results.push_back(std::move(res));
+            }
+            runner.queue_cv.notify_one();
+        }
+    });
+
+    // Background pipe reader thread: coalesces high-frequency pointer moves & resizes.
+    std::thread read_thread([&]() {
+        for (;;) {
+            VpPipeHeader hdr{};
+            if (!ReadExactPipe(pipe_in, &hdr, sizeof(hdr))) break;
+            if (hdr.magic != kVpPipeMagic || hdr.payload_bytes > kVpMaxPayloadBytes) break;
+
+            IncomingMsg msg{};
+            msg.kind = static_cast<VpMsgKind>(hdr.kind);
+            if (hdr.payload_bytes > 0) {
+                msg.payload.resize(hdr.payload_bytes);
+                if (!ReadExactPipe(pipe_in, msg.payload.data(), hdr.payload_bytes)) break;
+            }
+
+            if (msg.kind == VpMsgKind::Shutdown) break;
+            if (msg.kind == VpMsgKind::CancelLoad && msg.payload.size() >= sizeof(VpCancelLoadPayload)) {
+                VpCancelLoadPayload p{};
+                std::memcpy(&p, msg.payload.data(), sizeof(p));
+                uint64_t cur = runner.latest_generation.load(std::memory_order_acquire);
+                if (cur == p.generation) {
+                    runner.latest_generation.compare_exchange_strong(cur, cur + 1u);
+                }
+                continue;
+            }
+
+            {
+                std::lock_guard lock(runner.queue_mutex);
+                bool coalesced = false;
+                if (!runner.inbox.empty()) {
+                    auto& back = runner.inbox.back();
+                    if (msg.kind == VpMsgKind::Resize && back.kind == VpMsgKind::Resize) {
+                        back.payload = std::move(msg.payload);
+                        coalesced = true;
+                    } else if (msg.kind == VpMsgKind::Pointer && back.kind == VpMsgKind::Pointer &&
+                               msg.payload.size() >= sizeof(VpPointerPayload) &&
+                               back.payload.size() >= sizeof(VpPointerPayload)) {
+                        VpPointerPayload cur_p{}, back_p{};
+                        std::memcpy(&cur_p, msg.payload.data(), sizeof(cur_p));
+                        std::memcpy(&back_p, back.payload.data(), sizeof(back_p));
+                        if (cur_p.kind == PULSE_VIEWPORT_POINTER_MOVE && back_p.kind == PULSE_VIEWPORT_POINTER_MOVE) {
+                            back.payload = std::move(msg.payload);
+                            coalesced = true;
+                        }
+                    }
+                }
+                if (!coalesced) {
+                    runner.inbox.push_back(std::move(msg));
+                }
+            }
+            runner.queue_cv.notify_one();
+        }
+        runner.stop_requested.store(true, std::memory_order_release);
+        runner.load_cv.notify_all();
+        runner.queue_cv.notify_all();
+    });
+
+    // Main render loop.
+    while (!runner.stop_requested.load(std::memory_order_acquire)) {
+        std::deque<IncomingMsg> batch;
+        std::deque<LoadedMeshResult> meshes;
+        {
+            std::unique_lock lock(runner.queue_mutex);
+            const bool animating = runner.visible && (runner.animating_camera || runner.animating_explode);
+            if (runner.inbox.empty() && runner.loaded_results.empty() && !runner.stop_requested.load(std::memory_order_acquire)) {
+                if (animating) {
+                    runner.queue_cv.wait_for(lock, std::chrono::milliseconds(16), [&]() {
+                        return runner.stop_requested.load(std::memory_order_acquire) ||
+                               !runner.inbox.empty() || !runner.loaded_results.empty();
+                    });
+                } else {
+                    runner.queue_cv.wait(lock, [&]() {
+                        return runner.stop_requested.load(std::memory_order_acquire) ||
+                               !runner.inbox.empty() || !runner.loaded_results.empty();
+                    });
+                }
+            }
+            if (runner.stop_requested.load(std::memory_order_acquire)) break;
+            batch.swap(runner.inbox);
+            meshes.swap(runner.loaded_results);
+        }
+
+        bool dirty = false;
+        bool immediate_present = false;
+
+        for (auto& msg : batch) {
+            switch (msg.kind) {
+                case VpMsgKind::LoadFile: {
+                    if (msg.payload.size() < sizeof(VpLoadFileHeader)) break;
+                    VpLoadFileHeader hdr{};
+                    std::memcpy(&hdr, msg.payload.data(), sizeof(hdr));
+                    if (msg.payload.size() < sizeof(hdr) + hdr.path_utf8_bytes) break;
+                    std::string utf8(reinterpret_cast<const char*>(msg.payload.data() + sizeof(hdr)), hdr.path_utf8_bytes);
+                    runner.latest_generation.store(hdr.generation, std::memory_order_release);
+                    runner.SendStatus(hdr.generation, PULSE_VIEWPORT_LOADING, "正在加载 3D 模型...");
+                    {
+                        std::lock_guard lock(runner.load_mutex);
+                        runner.load_job_gen = hdr.generation;
+                        runner.load_job_path = std::filesystem::path(Utf8ToWideStr(utf8));
+                        runner.has_load_job = true;
+                    }
+                    runner.load_cv.notify_one();
+                    break;
+                }
+                case VpMsgKind::Resize: {
+                    if (msg.payload.size() < sizeof(VpResizePayload)) break;
+                    VpResizePayload p{};
+                    std::memcpy(&p, msg.payload.data(), sizeof(p));
+                    const float next_dpi = (std::clamp)(p.dpi_scale, 0.5f, 4.0f);
+                    if (std::fabs(next_dpi - runner.dpi_scale) > 0.01f) {
+                        runner.dpi_scale = next_dpi;
+                        runner.RecreateTextFormats();
+                    }
+                    const uint32_t nw = (std::clamp)(p.width, 16u, 8192u);
+                    const uint32_t nh = (std::clamp)(p.height, 16u, 8192u);
+                    if (nw != runner.vp_width || nh != runner.vp_height) {
+                        runner.RecreateTargets(nw, nh);
+                        runner.ClampTreeScroll();
+                    }
+                    dirty = true;
+                    immediate_present = true;
+                    break;
+                }
+                case VpMsgKind::SetTheme: {
+                    if (msg.payload.size() < sizeof(VpBoolPayload)) break;
+                    VpBoolPayload p{};
+                    std::memcpy(&p, msg.payload.data(), sizeof(p));
+                    const bool next_dark = p.value != 0;
+                    if (next_dark != runner.dark_theme) {
+                        runner.dark_theme = next_dark;
+                        dirty = true;
+                    }
+                    break;
+                }
+                case VpMsgKind::SetVisible: {
+                    if (msg.payload.size() < sizeof(VpBoolPayload)) break;
+                    VpBoolPayload p{};
+                    std::memcpy(&p, msg.payload.data(), sizeof(p));
+                    runner.visible = p.value != 0;
+                    if (runner.visible && runner.has_mesh) {
+                        dirty = true;
+                        immediate_present = true;
+                    }
+                    break;
+                }
+                case VpMsgKind::Pointer: {
+                    if (msg.payload.size() < sizeof(VpPointerPayload)) break;
+                    VpPointerPayload p{};
+                    std::memcpy(&p, msg.payload.data(), sizeof(p));
+                    if (runner.HandlePointer(p)) dirty = true;
+                    break;
+                }
+                case VpMsgKind::Key: {
+                    if (msg.payload.size() < sizeof(VpKeyPayload)) break;
+                    VpKeyPayload p{};
+                    std::memcpy(&p, msg.payload.data(), sizeof(p));
+                    if (runner.HandleKey(p)) dirty = true;
+                    break;
+                }
+                default:
+                    break;
+            }
+        }
+
+        for (auto& loaded : meshes) {
+            if (loaded.generation != runner.latest_generation.load(std::memory_order_acquire)) continue;
+            if (loaded.status != WorkerStatus::Ok) {
+                runner.has_mesh = false;
+                runner.selected_parts.clear();
+                runner.selected_part_index = -1;
+                runner.SyncEscapeState();
+                runner.SendStatus(loaded.generation, PULSE_VIEWPORT_FAILED,
+                    loaded.error.empty() ? "无法解析该 3D 模型文件" : loaded.error);
+                continue;
+            }
+            std::string upload_err;
+            if (!UploadMeshGeometry(runner.d3d, loaded.mesh, upload_err)) {
+                runner.has_mesh = false;
+                runner.SendStatus(loaded.generation, PULSE_VIEWPORT_FAILED, upload_err);
+                continue;
+            }
+            runner.has_mesh = true;
+            runner.mesh_format = loaded.mesh.format;
+            runner.mesh_triangles = loaded.mesh.TriangleCount();
+            runner.bounds = loaded.mesh.bounds;
+            runner.model_radius = (std::max)(loaded.mesh.bounds.Radius(), 1e-3f);
+            runner.wireframe = false;
+            runner.show_edges = true;
+            runner.explode_factor = 0.0f;
+            runner.explode_target = 0.0f;
+            runner.animating_explode = false;
+            runner.animating_camera = false;
+            runner.nav_hovered_face = -1;
+            runner.selected_parts.assign(runner.d3d.parts.size(), 0);
+            runner.selected_part_index = -1;
+            runner.BuildUiTreeFromMesh();
+            runner.camera.FitBounds(runner.bounds, 0.0f);
+            runner.SyncEscapeState();
+            if (!runner.RenderFrame(false)) {
+                runner.SendStatus(loaded.generation, PULSE_VIEWPORT_FAILED, "GPU device lost.");
+                runner.stop_requested.store(true, std::memory_order_release);
+                break;
+            }
+            runner.SendStatus(loaded.generation, PULSE_VIEWPORT_READY, "");
+            runner.SendFooter();
+            dirty = false;
+        }
+
+        if (runner.visible && runner.StepAnimations()) {
+            dirty = true;
+        }
+
+        if (dirty && runner.visible) {
+            if (!runner.RenderFrame(!immediate_present)) {
+                runner.SendStatus(runner.latest_generation.load(std::memory_order_acquire),
+                    PULSE_VIEWPORT_FAILED, "GPU device lost.");
+                break;
+            }
+        }
+    }
+
+    runner.stop_requested.store(true, std::memory_order_release);
+    runner.load_cv.notify_all();
+    if (load_thread.joinable()) load_thread.join();
+    if (read_thread.joinable()) {
+        CancelSynchronousIo(read_thread.native_handle());
+        read_thread.join();
+    }
+    return 0;
 }
 
 } // namespace pulse_cad

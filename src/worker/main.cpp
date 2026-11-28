@@ -239,14 +239,18 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     std::filesystem::path input_path;
     std::filesystem::path output_path;
     uint64_t shm_handle = 0;
+    uint64_t pipe_in_handle = 0;
+    uint64_t pipe_out_handle = 0;
     uint32_t width = 1024;
     uint32_t height = 768;
+    float dpi_scale = 1.0f;
+    bool dark_theme = false;
     float explode_factor = 0.0f;
 
     for (int i = 1; i < argc; ++i) {
         const std::wstring arg = argv[i];
         if (arg == L"--render" || arg == L"--render-bmp" || arg == L"--viewer" ||
-            arg == L"--generate-samples" || arg == L"--dump-tree") {
+            arg == L"--viewport" || arg == L"--generate-samples" || arg == L"--dump-tree") {
             mode = arg;
         } else if (arg == L"--input" && i + 1 < argc) {
             input_path = argv[++i];
@@ -254,16 +258,28 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
             output_path = argv[++i];
         } else if (arg == L"--shm" && i + 1 < argc) {
             shm_handle = std::wcstoull(argv[++i], nullptr, 10);
+        } else if (arg == L"--pipe-in" && i + 1 < argc) {
+            pipe_in_handle = std::wcstoull(argv[++i], nullptr, 10);
+        } else if (arg == L"--pipe-out" && i + 1 < argc) {
+            pipe_out_handle = std::wcstoull(argv[++i], nullptr, 10);
         } else if (arg == L"--width" && i + 1 < argc) {
             width = static_cast<uint32_t>(std::wcstoul(argv[++i], nullptr, 10));
         } else if (arg == L"--height" && i + 1 < argc) {
             height = static_cast<uint32_t>(std::wcstoul(argv[++i], nullptr, 10));
+        } else if (arg == L"--dpi" && i + 1 < argc) {
+            dpi_scale = std::wcstof(argv[++i], nullptr);
+        } else if (arg == L"--dark" && i + 1 < argc) {
+            dark_theme = std::wcstoul(argv[++i], nullptr, 10) != 0;
         } else if (arg == L"--explode" && i + 1 < argc) {
             explode_factor = std::wcstof(argv[++i], nullptr);
         }
     }
     LocalFree(argv);
 
+    if (mode == L"--viewport") {
+        return RunDirectCompositionViewport(
+            pipe_in_handle, pipe_out_handle, width, height, dpi_scale, dark_theme, LoadAnyCadFile);
+    }
     if (mode == L"--generate-samples" && !output_path.empty()) {
         std::string err;
         return GenerateOcctTestFixtures(output_path, err) ? 0 : 20;

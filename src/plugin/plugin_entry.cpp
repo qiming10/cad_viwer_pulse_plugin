@@ -2,7 +2,9 @@
 #include "common/ipc_protocol.h"
 
 #include <pulse/commands.h>
+#include <pulse/dispatch.h>
 #include <pulse/preview.h>
+#include <pulse/preview_viewport.h>
 #include <pulse/sdk.hpp>
 
 #include <windows.h>
@@ -13,12 +15,15 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <list>
+#include <memory>
 #include <mutex>
 #include <new>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -146,6 +151,14 @@ struct UniqueHandle {
     ~UniqueHandle() { Reset(); }
     UniqueHandle(const UniqueHandle&) = delete;
     UniqueHandle& operator=(const UniqueHandle&) = delete;
+    UniqueHandle(UniqueHandle&& o) noexcept : h(o.h) { o.h = nullptr; }
+    UniqueHandle& operator=(UniqueHandle&& o) noexcept {
+        if (this != &o) {
+            Reset(o.h);
+            o.h = nullptr;
+        }
+        return *this;
+    }
     void Reset(HANDLE v = nullptr) noexcept {
         if (h && h != INVALID_HANDLE_VALUE) {
             CloseHandle(h);
@@ -158,8 +171,11 @@ struct UniqueHandle {
 struct PluginInstance {
     pulse::sdk::Host host;
     PulsePreviewV1 preview{};
+    PulsePreviewViewportV1 viewport{};
+    PulseDispatchV1 dispatch{};
     PulseCommandsV1 commands{};
     std::array<PulsePreviewProviderId, kSupportedExtensions.size()> preview_ids{};
+    std::array<PulseViewportProviderId, kSupportedExtensions.size()> viewport_ids{};
     PulseCommandId viewer_command_id = 0;
     std::filesystem::path worker_exe;
     BitmapLruCache cache;
@@ -427,6 +443,557 @@ void PULSE_CALL InvokeViewerCommand(void* user, PulseCommandId command, const Pu
     }
 }
 
+// ---------------------------------------------------------------------------
+// DirectComposition 3D Viewport Session (pulse.preview.viewport v1)
+// ---------------------------------------------------------------------------
+bool ReadExactPipe(HANDLE h, void* dst, size_t bytes) noexcept {
+    auto* ptr = static_cast<uint8_t*>(dst);
+    size_t offset = 0;
+    while (offset < bytes) {
+        DWORD chunk = 0;
+        const DWORD want = static_cast<DWORD>((std::min)(bytes - offset, static_cast<size_t>(1u << 20)));
+        if (!ReadFile(h, ptr + offset, want, &chunk, nullptr) || chunk == 0) {
+            return false;
+        }
+        offset += chunk;
+    }
+    return true;
+}
+
+bool WriteExactPipe(HANDLE h, const void* src, size_t bytes) noexcept {
+    const auto* ptr = static_cast<const uint8_t*>(src);
+    size_t offset = 0;
+    while (offset < bytes) {
+        DWORD written = 0;
+        const DWORD want = static_cast<DWORD>((std::min)(bytes - offset, static_cast<size_t>(1u << 20)));
+        if (!WriteFile(h, ptr + offset, want, &written, nullptr) || written == 0) {
+            return false;
+        }
+        offset += written;
+    }
+    return true;
+}
+
+struct ViewportUiTask {
+    VpEvtKind kind = VpEvtKind::Status;
+    HANDLE surface_handle = nullptr;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint64_t generation = 0;
+    uint32_t state_or_cursor = 0;
+    std::string text1;
+    std::string text2;
+};
+
+struct CadViewportSession : std::enable_shared_from_this<CadViewportSession> {
+    PluginInstance* plugin = nullptr;
+    PulseViewportHostV1 host{};
+    UniqueHandle job;
+    UniqueHandle worker_proc;
+    UniqueHandle pipe_to_worker;
+    UniqueHandle pipe_from_worker;
+    std::mutex write_mutex;
+    std::thread reader_thread;
+
+    std::atomic<bool> alive{true};
+    std::atomic<bool> has_esc_state{false};
+    std::atomic<uint64_t> active_generation{0};
+
+    std::mutex ui_mutex;
+    std::deque<ViewportUiTask> ui_queue;
+    bool ui_pump_scheduled = false;
+    uint64_t pending_dispatch_token = 0;
+
+    ~CadViewportSession() {
+        ClearPendingHandles();
+    }
+
+    void ClearPendingHandles() noexcept {
+        std::lock_guard lock(ui_mutex);
+        for (auto& task : ui_queue) {
+            if (task.surface_handle && task.surface_handle != INVALID_HANDLE_VALUE) {
+                CloseHandle(task.surface_handle);
+                task.surface_handle = nullptr;
+            }
+        }
+        ui_queue.clear();
+    }
+
+    bool SendMsg(VpMsgKind kind, const void* payload, uint32_t bytes) noexcept {
+        std::lock_guard lock(write_mutex);
+        if (!pipe_to_worker) return false;
+        VpPipeHeader hdr{kVpPipeMagic, static_cast<uint32_t>(kind), bytes, 0u};
+        if (!WriteExactPipe(pipe_to_worker.h, &hdr, sizeof(hdr))) return false;
+        if (bytes > 0 && payload && !WriteExactPipe(pipe_to_worker.h, payload, bytes)) return false;
+        return true;
+    }
+
+    static void PULSE_CALL PumpUiTasks(void* user) {
+        auto* weak_box = static_cast<std::weak_ptr<CadViewportSession>*>(user);
+        std::shared_ptr<CadViewportSession> self;
+        if (weak_box) {
+            self = weak_box->lock();
+            delete weak_box;
+        }
+        if (!self) return;
+
+        for (;;) {
+            std::deque<ViewportUiTask> batch;
+            {
+                std::lock_guard lock(self->ui_mutex);
+                batch.swap(self->ui_queue);
+                if (batch.empty()) {
+                    self->ui_pump_scheduled = false;
+                    self->pending_dispatch_token = 0;
+                    return;
+                }
+            }
+            const bool is_alive = self->alive.load(std::memory_order_acquire);
+            for (auto& task : batch) {
+                if (!is_alive) {
+                    if (task.surface_handle && task.surface_handle != INVALID_HANDLE_VALUE) {
+                        CloseHandle(task.surface_handle);
+                    }
+                    continue;
+                }
+                switch (task.kind) {
+                    case VpEvtKind::SurfaceAttached:
+                        if (task.surface_handle && self->host.attach_surface) {
+                            self->host.attach_surface(
+                                self->host.context,
+                                static_cast<uint64_t>(reinterpret_cast<uintptr_t>(task.surface_handle)),
+                                task.width, task.height);
+                        }
+                        if (task.surface_handle && task.surface_handle != INVALID_HANDLE_VALUE) {
+                            CloseHandle(task.surface_handle);
+                        }
+                        break;
+                    case VpEvtKind::Status:
+                        if (self->host.set_status &&
+                            (task.generation == 0 || task.generation == self->active_generation.load(std::memory_order_acquire))) {
+                            self->host.set_status(self->host.context, task.state_or_cursor, View(task.text1));
+                        }
+                        break;
+                    case VpEvtKind::Cursor:
+                        if (self->host.set_cursor) {
+                            self->host.set_cursor(self->host.context, task.state_or_cursor);
+                        }
+                        break;
+                    case VpEvtKind::Footer:
+                        if (self->host.set_footer_hint) {
+                            self->host.set_footer_hint(self->host.context, View(task.text1), View(task.text2));
+                        }
+                        break;
+                    default:
+                        break;
+                }
+            }
+        }
+    }
+
+    void EnqueueUiTask(ViewportUiTask task) {
+        bool need_post = false;
+        {
+            std::lock_guard lock(ui_mutex);
+            if (!alive.load(std::memory_order_acquire)) {
+                if (task.surface_handle && task.surface_handle != INVALID_HANDLE_VALUE) {
+                    CloseHandle(task.surface_handle);
+                }
+                return;
+            }
+            ui_queue.push_back(std::move(task));
+            if (!ui_pump_scheduled) {
+                ui_pump_scheduled = true;
+                need_post = true;
+            }
+        }
+        if (need_post && plugin && plugin->dispatch.post) {
+            auto* weak_box = new (std::nothrow) std::weak_ptr<CadViewportSession>(shared_from_this());
+            if (!weak_box) return;
+            uint64_t token = 0;
+            const PulseStatus st = plugin->dispatch.post(plugin->dispatch.context, PumpUiTasks, weak_box, &token);
+            if (st != PULSE_OK) {
+                delete weak_box;
+                std::lock_guard lock(ui_mutex);
+                ui_pump_scheduled = false;
+                pending_dispatch_token = 0;
+            } else {
+                std::lock_guard lock(ui_mutex);
+                if (ui_pump_scheduled) pending_dispatch_token = token;
+            }
+        }
+    }
+
+    void RunReaderLoop() {
+        for (;;) {
+            VpPipeHeader hdr{};
+            if (!ReadExactPipe(pipe_from_worker.h, &hdr, sizeof(hdr))) break;
+            if (hdr.magic != kVpPipeMagic || hdr.payload_bytes > kVpMaxPayloadBytes) break;
+
+            std::vector<uint8_t> payload(hdr.payload_bytes);
+            if (hdr.payload_bytes > 0 && !ReadExactPipe(pipe_from_worker.h, payload.data(), hdr.payload_bytes)) {
+                break;
+            }
+
+            if (!alive.load(std::memory_order_acquire)) break;
+            const auto kind = static_cast<VpEvtKind>(hdr.kind);
+            if (kind == VpEvtKind::EscapeState) {
+                if (payload.size() >= sizeof(VpBoolPayload)) {
+                    VpBoolPayload p{};
+                    std::memcpy(&p, payload.data(), sizeof(p));
+                    has_esc_state.store(p.value != 0, std::memory_order_release);
+                }
+                continue;
+            }
+            if (kind == VpEvtKind::SurfaceAttached && payload.size() >= sizeof(VpSurfacePayload)) {
+                VpSurfacePayload p{};
+                std::memcpy(&p, payload.data(), sizeof(p));
+                HANDLE dup = nullptr;
+                if (worker_proc && p.worker_surface_handle != 0 &&
+                    DuplicateHandle(worker_proc.h,
+                        reinterpret_cast<HANDLE>(static_cast<uintptr_t>(p.worker_surface_handle)),
+                        GetCurrentProcess(), &dup, 0, FALSE, DUPLICATE_SAME_ACCESS) && dup) {
+                    ViewportUiTask task{};
+                    task.kind = VpEvtKind::SurfaceAttached;
+                    task.surface_handle = dup;
+                    task.width = p.width;
+                    task.height = p.height;
+                    EnqueueUiTask(std::move(task));
+                }
+            } else if (kind == VpEvtKind::Status && payload.size() >= sizeof(VpStatusHeader)) {
+                VpStatusHeader sh{};
+                std::memcpy(&sh, payload.data(), sizeof(sh));
+                if (payload.size() >= sizeof(sh) + sh.message_bytes) {
+                    ViewportUiTask task{};
+                    task.kind = VpEvtKind::Status;
+                    task.generation = sh.generation;
+                    task.state_or_cursor = sh.state;
+                    task.text1.assign(reinterpret_cast<const char*>(payload.data() + sizeof(sh)), sh.message_bytes);
+                    EnqueueUiTask(std::move(task));
+                }
+            } else if (kind == VpEvtKind::Cursor && payload.size() >= sizeof(VpCursorPayload)) {
+                VpCursorPayload p{};
+                std::memcpy(&p, payload.data(), sizeof(p));
+                ViewportUiTask task{};
+                task.kind = VpEvtKind::Cursor;
+                task.state_or_cursor = p.cursor_kind;
+                EnqueueUiTask(std::move(task));
+            } else if (kind == VpEvtKind::Footer && payload.size() >= sizeof(VpFooterHeader)) {
+                VpFooterHeader fh{};
+                std::memcpy(&fh, payload.data(), sizeof(fh));
+                if (payload.size() >= sizeof(fh) + fh.status_bytes + fh.hint_bytes) {
+                    ViewportUiTask task{};
+                    task.kind = VpEvtKind::Footer;
+                    task.text1.assign(reinterpret_cast<const char*>(payload.data() + sizeof(fh)), fh.status_bytes);
+                    task.text2.assign(reinterpret_cast<const char*>(payload.data() + sizeof(fh) + fh.status_bytes), fh.hint_bytes);
+                    EnqueueUiTask(std::move(task));
+                }
+            }
+        }
+        if (alive.load(std::memory_order_acquire)) {
+            ViewportUiTask failed{};
+            failed.kind = VpEvtKind::Status;
+            failed.generation = active_generation.load(std::memory_order_acquire);
+            failed.state_or_cursor = PULSE_VIEWPORT_FAILED;
+            failed.text1 = "3D 渲染进程已退出";
+            EnqueueUiTask(std::move(failed));
+        }
+    }
+
+    bool LaunchWorker(uint32_t width, uint32_t height, float dpi_scale, bool dark_theme) {
+        if (!plugin || plugin->worker_exe.empty() || !std::filesystem::exists(plugin->worker_exe)) {
+            return false;
+        }
+        SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
+        HANDLE h2w_read = nullptr, h2w_write = nullptr;
+        HANDLE w2h_read = nullptr, w2h_write = nullptr;
+        if (!CreatePipe(&h2w_read, &h2w_write, &sa, 64 * 1024) ||
+            !CreatePipe(&w2h_read, &w2h_write, &sa, 64 * 1024)) {
+            if (h2w_read) CloseHandle(h2w_read);
+            if (h2w_write) CloseHandle(h2w_write);
+            if (w2h_read) CloseHandle(w2h_read);
+            if (w2h_write) CloseHandle(w2h_write);
+            return false;
+        }
+        UniqueHandle child_in(h2w_read);
+        UniqueHandle parent_out(h2w_write);
+        UniqueHandle parent_in(w2h_read);
+        UniqueHandle child_out(w2h_write);
+
+        // Parent ends must not be inherited.
+        SetHandleInformation(parent_out.h, HANDLE_FLAG_INHERIT, 0);
+        SetHandleInformation(parent_in.h, HANDLE_FLAG_INHERIT, 0);
+
+        UniqueHandle job_obj(CreateJobObjectW(nullptr, nullptr));
+        if (job_obj) {
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli{};
+            jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            SetInformationJobObject(job_obj.h, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli));
+        }
+
+        SIZE_T attr_size = 0;
+        InitializeProcThreadAttributeList(nullptr, 1, 0, &attr_size);
+        std::vector<uint8_t> attr_buf(attr_size);
+        auto* attr_list = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attr_buf.data());
+        if (!InitializeProcThreadAttributeList(attr_list, 1, 0, &attr_size)) {
+            return false;
+        }
+        struct AttrGuard {
+            LPPROC_THREAD_ATTRIBUTE_LIST list;
+            ~AttrGuard() { DeleteProcThreadAttributeList(list); }
+        } attr_guard{attr_list};
+
+        HANDLE inherit_list[2] = {child_in.h, child_out.h};
+        if (!UpdateProcThreadAttribute(attr_list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                inherit_list, sizeof(inherit_list), nullptr, nullptr)) {
+            return false;
+        }
+
+        wchar_t dpi_buf[32]{};
+        swprintf_s(dpi_buf, L"%.3f", static_cast<double>(dpi_scale));
+        std::wstring cmdline = QuoteArg(plugin->worker_exe.wstring()) +
+            L" --viewport" +
+            L" --pipe-in " + std::to_wstring(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(child_in.h))) +
+            L" --pipe-out " + std::to_wstring(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(child_out.h))) +
+            L" --width " + std::to_wstring(width) +
+            L" --height " + std::to_wstring(height) +
+            L" --dpi " + dpi_buf +
+            L" --dark " + (dark_theme ? L"1" : L"0");
+
+        STARTUPINFOEXW si{};
+        si.StartupInfo.cb = sizeof(si);
+        si.lpAttributeList = attr_list;
+
+        PROCESS_INFORMATION pi{};
+        const DWORD flags = CREATE_NO_WINDOW | CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT;
+        if (!CreateProcessW(
+                plugin->worker_exe.c_str(), cmdline.data(),
+                nullptr, nullptr, TRUE, flags, nullptr,
+                plugin->worker_exe.parent_path().c_str(),
+                &si.StartupInfo, &pi)) {
+            return false;
+        }
+        UniqueHandle proc(pi.hProcess);
+        UniqueHandle thread(pi.hThread);
+        if (job_obj) AssignProcessToJobObject(job_obj.h, proc.h);
+        ResumeThread(thread.h);
+
+        // Close child pipe ends in parent so EOF propagates cleanly on exit.
+        child_in.Reset();
+        child_out.Reset();
+
+        job = std::move(job_obj);
+        worker_proc = std::move(proc);
+        pipe_to_worker = std::move(parent_out);
+        pipe_from_worker = std::move(parent_in);
+
+        auto self = shared_from_this();
+        reader_thread = std::thread([self]() { self->RunReaderLoop(); });
+        return true;
+    }
+
+    void Shutdown() noexcept {
+        alive.store(false, std::memory_order_release);
+        uint64_t token = 0;
+        {
+            std::lock_guard lock(ui_mutex);
+            token = pending_dispatch_token;
+            pending_dispatch_token = 0;
+        }
+        if (token != 0 && plugin && plugin->dispatch.cancel) {
+            plugin->dispatch.cancel(plugin->dispatch.context, token);
+        }
+        SendMsg(VpMsgKind::Shutdown, nullptr, 0);
+        {
+            std::lock_guard lock(write_mutex);
+            pipe_to_worker.Reset();
+        }
+        if (worker_proc) {
+            if (WaitForSingleObject(worker_proc.h, 500) != WAIT_OBJECT_0) {
+                TerminateProcess(worker_proc.h, 0);
+                WaitForSingleObject(worker_proc.h, 500);
+            }
+        }
+        if (reader_thread.joinable()) {
+            CancelSynchronousIo(reader_thread.native_handle());
+            reader_thread.join();
+        }
+        pipe_from_worker.Reset();
+        worker_proc.Reset();
+        job.Reset();
+        ClearPendingHandles();
+    }
+};
+
+struct ViewportSessionHandle {
+    std::shared_ptr<CadViewportSession> session;
+};
+
+PulseStatus PULSE_CALL ViewportCreateSession(void* user, const PulseViewportSessionInit* init, void** out_session) {
+    if (!user || !init || !out_session || init->size < sizeof(*init)) {
+        return PULSE_ERROR_ARGUMENT;
+    }
+    *out_session = nullptr;
+    auto& plugin = *static_cast<PluginInstance*>(user);
+    if (plugin.shutting_down.load(std::memory_order_acquire) || !plugin.dispatch.post) {
+        return PULSE_ERROR_UNAVAILABLE;
+    }
+    try {
+        auto session = std::make_shared<CadViewportSession>();
+        session->plugin = &plugin;
+        session->host = init->host;
+        if (!session->LaunchWorker(init->width, init->height, init->dpi_scale, init->dark_theme != 0)) {
+            session->Shutdown();
+            return PULSE_ERROR_INITIALIZATION;
+        }
+        auto* handle = new (std::nothrow) ViewportSessionHandle{std::move(session)};
+        if (!handle) {
+            return PULSE_ERROR_INITIALIZATION;
+        }
+        *out_session = handle;
+        return PULSE_OK;
+    } catch (...) {
+        return PULSE_ERROR_INITIALIZATION;
+    }
+}
+
+PulseStatus PULSE_CALL ViewportLoadFile(void* ptr, const PulseViewportFile* file) {
+    if (!ptr || !file || file->size < sizeof(*file) || !file->path.data || file->path.length == 0) {
+        return PULSE_ERROR_ARGUMENT;
+    }
+    auto& session = *static_cast<ViewportSessionHandle*>(ptr)->session;
+    if (!session.alive.load(std::memory_order_acquire)) return PULSE_ERROR_STATE;
+    try {
+        session.active_generation.store(file->generation, std::memory_order_release);
+        session.has_esc_state.store(false, std::memory_order_release);
+        std::vector<uint8_t> buf(sizeof(VpLoadFileHeader) + file->path.length);
+        VpLoadFileHeader hdr{file->generation, file->path.length, 0u};
+        std::memcpy(buf.data(), &hdr, sizeof(hdr));
+        std::memcpy(buf.data() + sizeof(hdr), file->path.data, file->path.length);
+        return session.SendMsg(VpMsgKind::LoadFile, buf.data(), static_cast<uint32_t>(buf.size()))
+            ? PULSE_OK : PULSE_ERROR_STATE;
+    } catch (...) {
+        return PULSE_ERROR_INITIALIZATION;
+    }
+}
+
+void PULSE_CALL ViewportCancelLoad(void* ptr, uint64_t generation) {
+    if (!ptr) return;
+    auto& session = *static_cast<ViewportSessionHandle*>(ptr)->session;
+    VpCancelLoadPayload p{generation};
+    session.SendMsg(VpMsgKind::CancelLoad, &p, sizeof(p));
+}
+
+void PULSE_CALL ViewportResize(void* ptr, uint32_t width, uint32_t height, float dpi_scale) {
+    if (!ptr) return;
+    auto& session = *static_cast<ViewportSessionHandle*>(ptr)->session;
+    VpResizePayload p{width, height, dpi_scale, 0u};
+    session.SendMsg(VpMsgKind::Resize, &p, sizeof(p));
+}
+
+void PULSE_CALL ViewportSetTheme(void* ptr, uint32_t dark_theme) {
+    if (!ptr) return;
+    auto& session = *static_cast<ViewportSessionHandle*>(ptr)->session;
+    VpBoolPayload p{dark_theme ? 1u : 0u, 0u};
+    session.SendMsg(VpMsgKind::SetTheme, &p, sizeof(p));
+}
+
+void PULSE_CALL ViewportSetVisible(void* ptr, uint32_t visible) {
+    if (!ptr) return;
+    auto& session = *static_cast<ViewportSessionHandle*>(ptr)->session;
+    VpBoolPayload p{visible ? 1u : 0u, 0u};
+    session.SendMsg(VpMsgKind::SetVisible, &p, sizeof(p));
+}
+
+uint32_t PULSE_CALL ViewportOnPointer(void* ptr, const PulseViewportPointerEvent* event) {
+    if (!ptr || !event || event->size < sizeof(*event)) return 0u;
+    auto& session = *static_cast<ViewportSessionHandle*>(ptr)->session;
+    VpPointerPayload p{event->kind, event->button, event->modifiers, event->x, event->y, event->wheel_delta};
+    session.SendMsg(VpMsgKind::Pointer, &p, sizeof(p));
+    switch (event->kind) {
+        case PULSE_VIEWPORT_POINTER_DOWN:
+            if (event->button == PULSE_VIEWPORT_BUTTON_LEFT ||
+                event->button == PULSE_VIEWPORT_BUTTON_RIGHT ||
+                event->button == PULSE_VIEWPORT_BUTTON_MIDDLE) {
+                return PULSE_VIEWPORT_EVENT_HANDLED | PULSE_VIEWPORT_EVENT_CAPTURE;
+            }
+            return 0u;
+        case PULSE_VIEWPORT_POINTER_UP:
+            if (event->button == PULSE_VIEWPORT_BUTTON_LEFT ||
+                event->button == PULSE_VIEWPORT_BUTTON_RIGHT ||
+                event->button == PULSE_VIEWPORT_BUTTON_MIDDLE) {
+                return PULSE_VIEWPORT_EVENT_HANDLED | PULSE_VIEWPORT_EVENT_RELEASE_CAPTURE;
+            }
+            return 0u;
+        case PULSE_VIEWPORT_POINTER_DBLCLK:
+        case PULSE_VIEWPORT_POINTER_MOVE:
+        case PULSE_VIEWPORT_POINTER_WHEEL:
+            return PULSE_VIEWPORT_EVENT_HANDLED;
+        default:
+            return 0u;
+    }
+}
+
+uint32_t PULSE_CALL ViewportOnKey(void* ptr, const PulseViewportKeyEvent* event) {
+    if (!ptr || !event || event->size < sizeof(*event)) return 0u;
+    if (event->kind != PULSE_VIEWPORT_KEY_DOWN) return 0u;
+    if ((event->modifiers & (PULSE_VIEWPORT_MOD_CTRL | PULSE_VIEWPORT_MOD_ALT)) != 0) return 0u;
+
+    auto& session = *static_cast<ViewportSessionHandle*>(ptr)->session;
+    const uint32_t vk = event->vk;
+    bool handled = false;
+    if (vk == VK_ESCAPE) {
+        if (session.has_esc_state.exchange(false, std::memory_order_acq_rel)) {
+            handled = true;
+        }
+    } else if ((vk >= '0' && vk <= '7') || (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD7) ||
+               vk == 'R' || vk == 'W' || vk == 'E' || vk == 'B' || vk == 'T' || vk == 'P' ||
+               vk == 'X' || vk == 'Y' || vk == 'Z' ||
+               vk == VK_OEM_PLUS || vk == VK_ADD || vk == VK_OEM_MINUS || vk == VK_SUBTRACT) {
+        handled = true;
+    }
+    if (!handled) return 0u;
+
+    VpKeyPayload p{event->kind, event->vk, event->modifiers, event->repeat};
+    session.SendMsg(VpMsgKind::Key, &p, sizeof(p));
+    return 1u;
+}
+
+void PULSE_CALL ViewportDestroySession(void* ptr) {
+    if (!ptr) return;
+    auto* handle = static_cast<ViewportSessionHandle*>(ptr);
+    if (handle->session) {
+        handle->session->Shutdown();
+    }
+    delete handle;
+}
+
+void RegisterViewportProvidersOptional(PluginInstance& plugin) {
+    if (plugin.host.Query(PULSE_DISPATCH_INTERFACE, PULSE_DISPATCH_VERSION, plugin.dispatch) != PULSE_OK) {
+        return;
+    }
+    if (plugin.host.Query(PULSE_PREVIEW_VIEWPORT_INTERFACE_NAME, PULSE_PREVIEW_VIEWPORT_VERSION_1, plugin.viewport) != PULSE_OK) {
+        return;
+    }
+    PulsePreviewViewportProvider provider{};
+    provider.size = sizeof(provider);
+    provider.user = &plugin;
+    provider.create_session = ViewportCreateSession;
+    provider.load_file = ViewportLoadFile;
+    provider.cancel_load = ViewportCancelLoad;
+    provider.resize = ViewportResize;
+    provider.set_theme = ViewportSetTheme;
+    provider.set_visible = ViewportSetVisible;
+    provider.on_pointer = ViewportOnPointer;
+    provider.on_key = ViewportOnKey;
+    provider.destroy_session = ViewportDestroySession;
+
+    for (size_t i = 0; i < kSupportedExtensions.size(); ++i) {
+        provider.extension = View(kSupportedExtensions[i]);
+        plugin.viewport.register_provider(plugin.viewport.context, &provider, &plugin.viewport_ids[i]);
+    }
+}
+
 PulseStatus PULSE_CALL Activate(void*) {
     return PULSE_OK;
 }
@@ -445,6 +1012,14 @@ void PULSE_CALL Destroy(void* user) {
     if (plugin->commands.unregister_command && plugin->viewer_command_id) {
         plugin->commands.unregister_command(plugin->commands.context, plugin->viewer_command_id);
         plugin->viewer_command_id = 0;
+    }
+    if (plugin->viewport.unregister_provider) {
+        for (auto& id : plugin->viewport_ids) {
+            if (id) {
+                plugin->viewport.unregister_provider(plugin->viewport.context, id);
+                id = 0;
+            }
+        }
     }
     if (plugin->preview.unregister_provider) {
         for (auto& id : plugin->preview_ids) {
@@ -526,6 +1101,7 @@ extern "C" __declspec(dllexport) PulseStatus PULSE_CALL PulsePluginEntryV1(
     if (status != PULSE_OK) {
         return status;
     }
+    RegisterViewportProvidersOptional(*plugin);
     RegisterViewerCommandOptional(*plugin);
     return PULSE_OK;
 }

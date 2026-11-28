@@ -72,4 +72,98 @@ inline bool ValidatePremultipliedBgra(const uint8_t* pixels, uint32_t width, uin
     return true;
 }
 
+// ---------------------------------------------------------------------------
+// DirectComposition Interactive Viewport Pipe Protocol (--viewport mode)
+// ---------------------------------------------------------------------------
+inline constexpr uint32_t kVpPipeMagic = 0x50565031u; // "PVP1"
+inline constexpr uint32_t kVpMaxPayloadBytes = 256u * 1024u;
+
+enum class VpMsgKind : uint32_t {
+    LoadFile = 1,
+    CancelLoad = 2,
+    Resize = 3,
+    SetTheme = 4,
+    SetVisible = 5,
+    Pointer = 6,
+    Key = 7,
+    Shutdown = 8,
+};
+
+enum class VpEvtKind : uint32_t {
+    SurfaceAttached = 101,
+    Status = 102,
+    Cursor = 103,
+    Footer = 104,
+    EscapeState = 105,
+};
+
+#pragma pack(push, 8)
+struct VpPipeHeader {
+    uint32_t magic;
+    uint32_t kind;
+    uint32_t payload_bytes;
+    uint32_t reserved;
+};
+
+struct VpLoadFileHeader {
+    uint64_t generation;
+    uint32_t path_utf8_bytes;
+    uint32_t reserved;
+};
+
+struct VpCancelLoadPayload {
+    uint64_t generation;
+};
+
+struct VpResizePayload {
+    uint32_t width;
+    uint32_t height;
+    float dpi_scale;
+    uint32_t reserved;
+};
+
+struct VpBoolPayload {
+    uint32_t value;
+    uint32_t reserved;
+};
+
+struct VpPointerPayload {
+    uint32_t kind;
+    uint32_t button;
+    uint32_t modifiers;
+    float x;
+    float y;
+    int32_t wheel_delta;
+};
+
+struct VpKeyPayload {
+    uint32_t kind;
+    uint32_t vk;
+    uint32_t modifiers;
+    uint32_t repeat;
+};
+
+struct VpSurfacePayload {
+    uint64_t worker_surface_handle;
+    uint32_t width;
+    uint32_t height;
+};
+
+struct VpStatusHeader {
+    uint64_t generation;
+    uint32_t state;
+    uint32_t message_bytes;
+};
+
+struct VpCursorPayload {
+    uint32_t cursor_kind;
+    uint32_t reserved;
+};
+
+struct VpFooterHeader {
+    uint32_t status_bytes;
+    uint32_t hint_bytes;
+};
+#pragma pack(pop)
+
 } // namespace pulse_cad

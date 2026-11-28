@@ -3,18 +3,26 @@
 
 #include <pulse/abi.h>
 #include <pulse/commands.h>
+#include <pulse/dispatch.h>
 #include <pulse/preview.h>
+#include <pulse/preview_viewport.h>
 
 #include <windows.h>
+#include <d3d11.h>
+#include <dcomp.h>
+#include <dxgi.h>
+#include <wrl/client.h>
 
 #include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -22,8 +30,53 @@ namespace {
 
 struct MockHost {
     std::map<std::string, PulsePreviewProvider> providers;
+    std::map<std::string, PulsePreviewViewportProvider> viewport_providers;
     uint64_t next_id = 1;
     std::vector<std::string> commands;
+
+    struct DispatchedItem {
+        uint64_t token = 0;
+        PulseDispatchCallback cb = nullptr;
+        void* user = nullptr;
+    };
+    std::mutex dispatch_mutex;
+    std::deque<DispatchedItem> dispatch_queue;
+    uint64_t next_dispatch_token = 1;
+
+    void PumpDispatch() {
+        for (;;) {
+            DispatchedItem item{};
+            {
+                std::lock_guard lock(dispatch_mutex);
+                if (dispatch_queue.empty()) return;
+                item = dispatch_queue.front();
+                dispatch_queue.pop_front();
+            }
+            if (item.cb) item.cb(item.user);
+        }
+    }
+
+    static PulseStatus PULSE_CALL PostDispatch(void* ctx, PulseDispatchCallback cb, void* user, uint64_t* out_token) {
+        auto& self = *static_cast<MockHost*>(ctx);
+        if (!cb) return PULSE_ERROR_ARGUMENT;
+        std::lock_guard lock(self.dispatch_mutex);
+        const uint64_t tok = self.next_dispatch_token++;
+        self.dispatch_queue.push_back({tok, cb, user});
+        if (out_token) *out_token = tok;
+        return PULSE_OK;
+    }
+
+    static PulseStatus PULSE_CALL CancelDispatch(void* ctx, uint64_t token) {
+        auto& self = *static_cast<MockHost*>(ctx);
+        std::lock_guard lock(self.dispatch_mutex);
+        for (auto it = self.dispatch_queue.begin(); it != self.dispatch_queue.end(); ++it) {
+            if (it->token == token) {
+                self.dispatch_queue.erase(it);
+                return PULSE_OK;
+            }
+        }
+        return PULSE_ERROR_STATE;
+    }
 
     static PulseStatus PULSE_CALL RegisterProvider(void* ctx, const PulsePreviewProvider* provider, PulsePreviewProviderId* out_id) {
         auto& self = *static_cast<MockHost*>(ctx);
@@ -38,6 +91,22 @@ struct MockHost {
 
     static PulseStatus PULSE_CALL UnregisterProvider(void* ctx, PulsePreviewProviderId id) {
         (void)ctx;
+        return id ? PULSE_OK : PULSE_ERROR_ARGUMENT;
+    }
+
+    static PulseStatus PULSE_CALL RegisterViewportProvider(void* ctx, const PulsePreviewViewportProvider* provider, PulseViewportProviderId* out_id) {
+        auto& self = *static_cast<MockHost*>(ctx);
+        if (!provider || !provider->create_session || !provider->load_file || !provider->destroy_session ||
+            !provider->extension.data || !out_id) {
+            return PULSE_ERROR_ARGUMENT;
+        }
+        std::string ext(provider->extension.data, provider->extension.length);
+        self.viewport_providers[ext] = *provider;
+        *out_id = self.next_id++;
+        return PULSE_OK;
+    }
+
+    static PulseStatus PULSE_CALL UnregisterViewportProvider(void*, PulseViewportProviderId id) {
         return id ? PULSE_OK : PULSE_ERROR_ARGUMENT;
     }
 
@@ -58,6 +127,16 @@ struct MockHost {
         const std::string_view iface(name.data, name.length);
         if (iface == PULSE_PREVIEW_INTERFACE_NAME && version == PULSE_PREVIEW_VERSION_1 && out_size >= sizeof(PulsePreviewV1)) {
             PulsePreviewV1 table{sizeof(table), PULSE_PREVIEW_VERSION_1, &self, RegisterProvider, UnregisterProvider};
+            std::memcpy(out_table, &table, sizeof(table));
+            return PULSE_OK;
+        }
+        if (iface == PULSE_PREVIEW_VIEWPORT_INTERFACE_NAME && version == PULSE_PREVIEW_VIEWPORT_VERSION_1 && out_size >= sizeof(PulsePreviewViewportV1)) {
+            PulsePreviewViewportV1 table{sizeof(table), PULSE_PREVIEW_VIEWPORT_VERSION_1, &self, RegisterViewportProvider, UnregisterViewportProvider};
+            std::memcpy(out_table, &table, sizeof(table));
+            return PULSE_OK;
+        }
+        if (iface == PULSE_DISPATCH_INTERFACE && version == PULSE_DISPATCH_VERSION && out_size >= sizeof(PulseDispatchV1)) {
+            PulseDispatchV1 table{sizeof(table), PULSE_DISPATCH_VERSION, &self, PostDispatch, CancelDispatch};
             std::memcpy(out_table, &table, sizeof(table));
             return PULSE_OK;
         }
@@ -387,6 +466,214 @@ int main() {
         }
     }
 #endif
+
+    // 6. End-to-end DirectComposition 3D Viewport (pulse.preview.viewport v1) verification
+    {
+        if (mock_host.viewport_providers.size() != 7 || !mock_host.viewport_providers.count(".stl") ||
+            !mock_host.viewport_providers.count(".step")) {
+            std::fprintf(stderr, "[FAIL] Expected 7 viewport providers registered, got %zu\n",
+                mock_host.viewport_providers.size());
+            plugin.destroy(plugin.instance);
+            return 16;
+        }
+
+        // Create a real host DCompositionDevice to validate the cross-process surface handle from cad_worker.exe.
+        Microsoft::WRL::ComPtr<ID3D11Device> host_d3d;
+        Microsoft::WRL::ComPtr<IDXGIDevice> host_dxgi;
+        Microsoft::WRL::ComPtr<IDCompositionDevice> host_dcomp;
+        D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1};
+        if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                levels, ARRAYSIZE(levels), D3D11_SDK_VERSION, &host_d3d, nullptr, nullptr))) {
+            D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                levels, ARRAYSIZE(levels), D3D11_SDK_VERSION, &host_d3d, nullptr, nullptr);
+        }
+        if (host_d3d && SUCCEEDED(host_d3d.As(&host_dxgi))) {
+            DCompositionCreateDevice(host_dxgi.Get(), IID_PPV_ARGS(&host_dcomp));
+        }
+
+        struct ViewportHostSink {
+            IDCompositionDevice* dcomp = nullptr;
+            bool surface_attached = false;
+            bool dcomp_surface_valid = false;
+            uint32_t surface_w = 0, surface_h = 0;
+            uint32_t state = 0;
+            uint32_t cursor = 0;
+            std::string status_msg;
+            std::string footer_status;
+            std::string footer_hint;
+
+            static PulseStatus PULSE_CALL Attach(void* ctx, uint64_t handle, uint32_t w, uint32_t h) {
+                auto& s = *static_cast<ViewportHostSink*>(ctx);
+                if (!handle || !w || !h) return PULSE_ERROR_ARGUMENT;
+                s.surface_attached = true;
+                s.surface_w = w;
+                s.surface_h = h;
+                if (s.dcomp) {
+                    Microsoft::WRL::ComPtr<IUnknown> surf;
+                    s.dcomp_surface_valid = SUCCEEDED(s.dcomp->CreateSurfaceFromHandle(
+                        reinterpret_cast<HANDLE>(static_cast<uintptr_t>(handle)), &surf)) && surf != nullptr;
+                } else {
+                    s.dcomp_surface_valid = true;
+                }
+                return s.dcomp_surface_valid ? PULSE_OK : PULSE_ERROR_UNAVAILABLE;
+            }
+            static PulseStatus PULSE_CALL Detach(void* ctx) {
+                static_cast<ViewportHostSink*>(ctx)->surface_attached = false;
+                return PULSE_OK;
+            }
+            static PulseStatus PULSE_CALL SetStatus(void* ctx, uint32_t st, PulseStringView msg) {
+                auto& s = *static_cast<ViewportHostSink*>(ctx);
+                s.state = st;
+                s.status_msg = msg.data && msg.length ? std::string(msg.data, msg.length) : std::string{};
+                return PULSE_OK;
+            }
+            static PulseStatus PULSE_CALL SetCursor(void* ctx, uint32_t c) {
+                static_cast<ViewportHostSink*>(ctx)->cursor = c;
+                return PULSE_OK;
+            }
+            static PulseStatus PULSE_CALL SetFooter(void* ctx, PulseStringView st, PulseStringView hint) {
+                auto& s = *static_cast<ViewportHostSink*>(ctx);
+                s.footer_status = st.data && st.length ? std::string(st.data, st.length) : std::string{};
+                s.footer_hint = hint.data && hint.length ? std::string(hint.data, hint.length) : std::string{};
+                return PULSE_OK;
+            }
+        } sink{host_dcomp.Get()};
+
+        const auto& vp_prov = mock_host.viewport_providers.at(".stl");
+        PulseViewportSessionInit init{};
+        init.size = sizeof(init);
+        init.host.size = sizeof(init.host);
+        init.host.version = PULSE_PREVIEW_VIEWPORT_VERSION_1;
+        init.host.context = &sink;
+        init.host.attach_surface = ViewportHostSink::Attach;
+        init.host.detach_surface = ViewportHostSink::Detach;
+        init.host.set_status = ViewportHostSink::SetStatus;
+        init.host.set_cursor = ViewportHostSink::SetCursor;
+        init.host.set_footer_hint = ViewportHostSink::SetFooter;
+        init.host_process_id = static_cast<uint64_t>(GetCurrentProcessId());
+        init.width = 640;
+        init.height = 480;
+        init.dpi_scale = 1.25f;
+        init.dark_theme = 1u;
+        init.embedded = 0u;
+
+        void* vp_session = nullptr;
+        if (vp_prov.create_session(vp_prov.user, &init, &vp_session) != PULSE_OK || !vp_session) {
+            std::fprintf(stderr, "[FAIL] Viewport create_session failed\n");
+            plugin.destroy(plugin.instance);
+            return 17;
+        }
+
+        const auto wait_until = [&](auto pred, uint64_t timeout_ms) -> bool {
+            const uint64_t end = GetTickCount64() + timeout_ms;
+            while (GetTickCount64() < end) {
+                mock_host.PumpDispatch();
+                if (pred()) return true;
+                Sleep(10);
+            }
+            mock_host.PumpDispatch();
+            return pred();
+        };
+
+        if (!wait_until([&] { return sink.surface_attached && sink.dcomp_surface_valid; }, 8000)) {
+            std::fprintf(stderr, "[FAIL] Worker did not attach a valid cross-process DirectComposition surface\n");
+            vp_prov.destroy_session(vp_session);
+            plugin.destroy(plugin.instance);
+            return 18;
+        }
+        std::printf("[PASS] Isolated cad_worker --viewport attached valid cross-process DComp surface (%ux%u)\n",
+            sink.surface_w, sink.surface_h);
+
+        // Load STL model into resident viewport session.
+        const auto stl_u8_raw = sample_stl.u8string();
+        const std::string stl_u8(reinterpret_cast<const char*>(stl_u8_raw.data()), stl_u8_raw.size());
+        PulseViewportFile vp_file{};
+        vp_file.size = sizeof(vp_file);
+        vp_file.path = {stl_u8.data(), static_cast<uint32_t>(stl_u8.size())};
+        vp_file.modified = 123456789ull;
+        vp_file.size_bytes = static_cast<uint64_t>(std::filesystem::file_size(sample_stl));
+        vp_file.generation = 1;
+        if (vp_prov.load_file(vp_session, &vp_file) != PULSE_OK ||
+            !wait_until([&] { return sink.state == PULSE_VIEWPORT_READY && !sink.footer_status.empty(); }, 10000)) {
+            std::fprintf(stderr, "[FAIL] Viewport failed to load STL (state=%u, msg=%s)\n",
+                sink.state, sink.status_msg.c_str());
+            vp_prov.destroy_session(vp_session);
+            plugin.destroy(plugin.instance);
+            return 19;
+        }
+        std::printf("[PASS] Viewport rendered STL live (footer: %s)\n", sink.footer_status.c_str());
+
+        // Exercise interactive pointer drag, wheel zoom, resize, theme toggle, explode key and 2-stage Escape.
+        PulseViewportPointerEvent down{sizeof(down), PULSE_VIEWPORT_POINTER_DOWN, PULSE_VIEWPORT_BUTTON_LEFT, PULSE_VIEWPORT_MOD_LBUTTON, 200.0f, 200.0f, 0, 0};
+        PulseViewportPointerEvent move{sizeof(move), PULSE_VIEWPORT_POINTER_MOVE, PULSE_VIEWPORT_BUTTON_NONE, PULSE_VIEWPORT_MOD_LBUTTON, 260.0f, 220.0f, 0, 0};
+        PulseViewportPointerEvent up{sizeof(up), PULSE_VIEWPORT_POINTER_UP, PULSE_VIEWPORT_BUTTON_LEFT, 0, 260.0f, 220.0f, 0, 0};
+        PulseViewportPointerEvent wheel{sizeof(wheel), PULSE_VIEWPORT_POINTER_WHEEL, PULSE_VIEWPORT_BUTTON_NONE, 0, 260.0f, 220.0f, 120, 0};
+        if ((vp_prov.on_pointer(vp_session, &down) & (PULSE_VIEWPORT_EVENT_HANDLED | PULSE_VIEWPORT_EVENT_CAPTURE)) !=
+                (PULSE_VIEWPORT_EVENT_HANDLED | PULSE_VIEWPORT_EVENT_CAPTURE) ||
+            (vp_prov.on_pointer(vp_session, &move) & PULSE_VIEWPORT_EVENT_HANDLED) == 0 ||
+            (vp_prov.on_pointer(vp_session, &up) & (PULSE_VIEWPORT_EVENT_HANDLED | PULSE_VIEWPORT_EVENT_RELEASE_CAPTURE)) !=
+                (PULSE_VIEWPORT_EVENT_HANDLED | PULSE_VIEWPORT_EVENT_RELEASE_CAPTURE) ||
+            (vp_prov.on_pointer(vp_session, &wheel) & PULSE_VIEWPORT_EVENT_HANDLED) == 0) {
+            std::fprintf(stderr, "[FAIL] Pointer event return masks unexpected\n");
+            vp_prov.destroy_session(vp_session);
+            plugin.destroy(plugin.instance);
+            return 20;
+        }
+        vp_prov.resize(vp_session, 800, 600, 1.5f);
+        vp_prov.set_theme(vp_session, 0u);
+
+        // Key negotiation: Space/arrows pass through (0); B explodes (1); then Esc consumes once (1) and passes through next (0).
+        PulseViewportKeyEvent key_space{sizeof(key_space), PULSE_VIEWPORT_KEY_DOWN, VK_SPACE, 0, 0, 0};
+        PulseViewportKeyEvent key_right{sizeof(key_right), PULSE_VIEWPORT_KEY_DOWN, VK_RIGHT, 0, 0, 0};
+        PulseViewportKeyEvent key_b{sizeof(key_b), PULSE_VIEWPORT_KEY_DOWN, 'B', 0, 0, 0};
+        PulseViewportKeyEvent key_esc{sizeof(key_esc), PULSE_VIEWPORT_KEY_DOWN, VK_ESCAPE, 0, 0, 0};
+        if (vp_prov.on_key(vp_session, &key_space) != 0u ||
+            vp_prov.on_key(vp_session, &key_right) != 0u ||
+            vp_prov.on_key(vp_session, &key_b) != 1u) {
+            std::fprintf(stderr, "[FAIL] Key negotiation failed for Space/Right/B\n");
+            vp_prov.destroy_session(vp_session);
+            plugin.destroy(plugin.instance);
+            return 21;
+        }
+        // Wait briefly for worker to report EscapeState = true after explode starts.
+        Sleep(120);
+        mock_host.PumpDispatch();
+        const uint32_t esc1 = vp_prov.on_key(vp_session, &key_esc);
+        const uint32_t esc2 = vp_prov.on_key(vp_session, &key_esc);
+        if (esc1 != 1u || esc2 != 0u) {
+            std::fprintf(stderr, "[FAIL] Two-stage Escape negotiation failed (esc1=%u, esc2=%u)\n", esc1, esc2);
+            vp_prov.destroy_session(vp_session);
+            plugin.destroy(plugin.instance);
+            return 22;
+        }
+        std::printf("[PASS] Viewport pointer drag/wheel, resize, theme, explode and 2-stage Esc negotiation passed\n");
+
+#if PULSE_CAD_HAS_OCCT
+        // Reuse the SAME resident worker session to switch from STL to STEP.
+        const auto step_in = dir / L"sample_fixture_中文.step";
+        const auto step_u8_raw = step_in.u8string();
+        const std::string step_u8(reinterpret_cast<const char*>(step_u8_raw.data()), step_u8_raw.size());
+        sink.state = 0;
+        sink.footer_status.clear();
+        vp_file.path = {step_u8.data(), static_cast<uint32_t>(step_u8.size())};
+        vp_file.size_bytes = static_cast<uint64_t>(std::filesystem::file_size(step_in));
+        vp_file.generation = 2;
+        if (vp_prov.load_file(vp_session, &vp_file) != PULSE_OK ||
+            !wait_until([&] { return sink.state == PULSE_VIEWPORT_READY && sink.footer_status.find("STEP") != std::string::npos; }, 10000)) {
+            std::fprintf(stderr, "[FAIL] Resident session switch STL -> STEP failed (state=%u, footer=%s)\n",
+                sink.state, sink.footer_status.c_str());
+            vp_prov.destroy_session(vp_session);
+            plugin.destroy(plugin.instance);
+            return 23;
+        }
+        std::printf("[PASS] Resident viewport session switched STL -> STEP seamlessly (footer: %s)\n",
+            sink.footer_status.c_str());
+#endif
+
+        vp_prov.destroy_session(vp_session);
+        mock_host.PumpDispatch();
+        std::printf("[PASS] Viewport session shut down cleanly\n");
+    }
 
     plugin.deactivate(plugin.instance);
     plugin.destroy(plugin.instance);

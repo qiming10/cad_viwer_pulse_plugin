@@ -8,6 +8,7 @@
 #include <pulse/preview_viewport.h>
 
 #include <windows.h>
+#include <winioctl.h>
 #include <d3d11.h>
 #include <dcomp.h>
 #include <dxgi.h>
@@ -272,6 +273,41 @@ std::filesystem::path ExeDir() {
     buf.resize(len);
     return std::filesystem::path(buf).parent_path();
 }
+
+struct BlockedStl {
+    HANDLE event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    HANDLE file = INVALID_HANDLE_VALUE;
+    OVERLAPPED overlapped{};
+    REQUEST_OPLOCK_OUTPUT_BUFFER result{};
+    std::filesystem::path path;
+
+    bool Hold(const std::filesystem::path& fixture) {
+        path = fixture;
+        if (!event || !WriteSampleBinaryStl(path)) return false;
+        file = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+            FILE_FLAG_OVERLAPPED, nullptr);
+        if (file == INVALID_HANDLE_VALUE) return false;
+        overlapped.hEvent = event;
+        REQUEST_OPLOCK_INPUT_BUFFER request{REQUEST_OPLOCK_CURRENT_VERSION, sizeof(request),
+            OPLOCK_LEVEL_CACHE_READ | OPLOCK_LEVEL_CACHE_WRITE | OPLOCK_LEVEL_CACHE_HANDLE,
+            REQUEST_OPLOCK_INPUT_FLAG_REQUEST};
+        return !DeviceIoControl(file, FSCTL_REQUEST_OPLOCK, &request, sizeof(request),
+            &result, sizeof(result), nullptr, &overlapped) && GetLastError() == ERROR_IO_PENDING;
+    }
+
+    ~BlockedStl() {
+        if (file != INVALID_HANDLE_VALUE) {
+            CancelIoEx(file, &overlapped);
+            DWORD bytes = 0;
+            GetOverlappedResult(file, &overlapped, &bytes, TRUE);
+            CloseHandle(file);
+        }
+        if (event) CloseHandle(event);
+        std::error_code error;
+        std::filesystem::remove(path, error);
+    }
+};
 
 } // namespace
 
@@ -573,6 +609,8 @@ int main() {
             IDCompositionDevice* dcomp = nullptr;
             bool surface_attached = false;
             bool dcomp_surface_valid = false;
+            unsigned surface_count = 0;
+            unsigned failed_count = 0;
             uint32_t surface_w = 0, surface_h = 0;
             uint32_t state = 0;
             uint32_t cursor = 0;
@@ -584,6 +622,7 @@ int main() {
                 auto& s = *static_cast<ViewportHostSink*>(ctx);
                 if (!handle || !w || !h) return PULSE_ERROR_ARGUMENT;
                 s.surface_attached = true;
+                ++s.surface_count;
                 s.surface_w = w;
                 s.surface_h = h;
                 if (s.dcomp) {
@@ -602,6 +641,7 @@ int main() {
             static PulseStatus PULSE_CALL SetStatus(void* ctx, uint32_t st, PulseStringView msg) {
                 auto& s = *static_cast<ViewportHostSink*>(ctx);
                 s.state = st;
+                if (st == PULSE_VIEWPORT_FAILED) ++s.failed_count;
                 s.status_msg = msg.data && msg.length ? std::string(msg.data, msg.length) : std::string{};
                 return PULSE_OK;
             }
@@ -849,6 +889,7 @@ int main() {
 
 #if PULSE_CAD_HAS_OCCT
         // Reuse the SAME resident worker session to switch from STL to STEP.
+        const unsigned ready_surface_count = sink.surface_count;
         click(200.0f, 27.0f);  // Keep the STL assembly hidden across the switch.
         click(750.0f, 563.0f);
         if (!footer_has("已隐藏") || !footer_has(" · 透视")) {
@@ -868,7 +909,8 @@ int main() {
         if (vp_prov.load_file(vp_session, &vp_file) != PULSE_OK ||
             !wait_until([&] { return sink.state == PULSE_VIEWPORT_READY &&
                 sink.footer_status.find("STEP") != std::string::npos &&
-                sink.footer_status.find(" · 正交") != std::string::npos; }, 10000)) {
+                sink.footer_status.find(" · 正交") != std::string::npos; }, 10000) ||
+            sink.surface_count != ready_surface_count) {
             std::fprintf(stderr, "[FAIL] Resident session switch STL -> STEP failed (state=%u, footer=%s)\n",
                 sink.state, sink.footer_status.c_str());
             vp_prov.destroy_session(vp_session);
@@ -922,6 +964,57 @@ int main() {
             return 28;
         }
         std::printf("[PASS] Cancellation suppresses old status and footer and the session loads the next file\n");
+
+        BlockedStl blocked;
+        if (!blocked.Hold(dir / (L"viewport_blocked_" + std::to_wstring(GetCurrentProcessId()) + L".stl"))) {
+            std::fprintf(stderr, "[FAIL] Could not hold the STL fixture open with a Windows oplock\n");
+            vp_prov.destroy_session(vp_session);
+            plugin.destroy(plugin.instance);
+            return 30;
+        }
+        const auto blocked_u8 = blocked.path.u8string();
+        auto slow_file = vp_file;
+        slow_file.path = {reinterpret_cast<const char*>(blocked_u8.data()), static_cast<uint32_t>(blocked_u8.size())};
+        slow_file.generation = 4;
+        if (vp_prov.load_file(vp_session, &slow_file) != PULSE_OK ||
+            !wait_until([&] { return WaitForSingleObject(blocked.event, 0) == WAIT_OBJECT_0; }, 8000) ||
+            !(blocked.result.Flags & REQUEST_OPLOCK_OUTPUT_FLAG_ACK_REQUIRED)) {
+            std::fprintf(stderr, "[FAIL] The worker did not reach the blocked STL read\n");
+            vp_prov.destroy_session(vp_session);
+            plugin.destroy(plugin.instance);
+            return 30;
+        }
+        const unsigned previous_surface_count = sink.surface_count;
+        const unsigned previous_failures = sink.failed_count;
+        vp_prov.resize(vp_session, 720, 510, 1.5f);
+        vp_prov.cancel_load(vp_session, slow_file.generation);
+        sink.state = 0;
+        sink.footer_status.clear();
+        auto missing_path = blocked.path;
+        missing_path += L".missing.stl";
+        const auto missing_path_u8 = missing_path.u8string();
+        auto superseded_file = slow_file;
+        superseded_file.path = {reinterpret_cast<const char*>(missing_path_u8.data()), static_cast<uint32_t>(missing_path_u8.size())};
+        superseded_file.generation = 5;
+        if (vp_prov.load_file(vp_session, &superseded_file) != PULSE_OK) {
+            std::fprintf(stderr, "[FAIL] Could not submit the intermediate viewport request\n");
+            vp_prov.destroy_session(vp_session);
+            plugin.destroy(plugin.instance);
+            return 30;
+        }
+        vp_file.generation = 6;
+        if (vp_prov.load_file(vp_session, &vp_file) != PULSE_OK ||
+            !wait_until([&] { return sink.state == PULSE_VIEWPORT_READY && sink.footer_status.find("STL") != std::string::npos; }, 8000) ||
+            !sink.surface_attached || !sink.dcomp_surface_valid || sink.surface_count != previous_surface_count + 1 ||
+            sink.surface_w != 720 || sink.surface_h != 510 || sink.failed_count != previous_failures) {
+            std::fprintf(stderr, "[FAIL] Interrupted viewport switch (state=%u, surface=%ux%u, attachments=%u->%u, failures=%u->%u, msg=%s)\n",
+                sink.state, sink.surface_w, sink.surface_h, previous_surface_count, sink.surface_count,
+                previous_failures, sink.failed_count, sink.status_msg.c_str());
+            vp_prov.destroy_session(vp_session);
+            plugin.destroy(plugin.instance);
+            return 30;
+        }
+        std::printf("[PASS] Rendered the latest model at the current viewport size while the old STL read was held\n");
 
         vp_prov.destroy_session(vp_session);
         mock_host.PumpDispatch();

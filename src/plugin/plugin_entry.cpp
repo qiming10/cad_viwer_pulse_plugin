@@ -13,6 +13,8 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <deque>
@@ -21,6 +23,7 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -284,7 +287,10 @@ bool LaunchIsolatedRender(
     if (job) {
         AssignProcessToJobObject(job.h, proc.h);
     }
-    ResumeThread(thread.h);
+    if (ResumeThread(thread.h) == static_cast<DWORD>(-1)) {
+        TerminateProcess(proc.h, 1);
+        return false;
+    }
 
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(kWorkerTimeoutMs);
     for (;;) {
@@ -476,13 +482,19 @@ bool WriteExactPipe(HANDLE h, const void* src, size_t bytes) noexcept {
 
 struct ViewportUiTask {
     VpEvtKind kind = VpEvtKind::Status;
-    HANDLE surface_handle = nullptr;
+    UniqueHandle surface_handle;
     uint32_t width = 0;
     uint32_t height = 0;
-    uint64_t generation = 0;
+    std::optional<uint64_t> generation;
     uint32_t state_or_cursor = 0;
     std::string text1;
     std::string text2;
+};
+
+struct ViewportMessage {
+    VpMsgKind kind;
+    std::vector<uint8_t> payload;
+    std::optional<uint32_t> move_modifiers;
 };
 
 struct CadViewportSession : std::enable_shared_from_this<CadViewportSession> {
@@ -493,49 +505,97 @@ struct CadViewportSession : std::enable_shared_from_this<CadViewportSession> {
     UniqueHandle pipe_to_worker;
     UniqueHandle pipe_from_worker;
     std::mutex write_mutex;
+    std::condition_variable write_cv;
+    std::deque<ViewportMessage> write_queue;
+    bool writer_stopping = false;
+    std::thread writer_thread;
     std::thread reader_thread;
 
     std::atomic<bool> alive{true};
-    std::atomic<bool> has_esc_state{false};
-    std::atomic<uint64_t> active_generation{0};
+    bool has_esc_state = false;
+    std::optional<uint64_t> active_generation;
 
     std::mutex ui_mutex;
     std::deque<ViewportUiTask> ui_queue;
     bool ui_pump_scheduled = false;
     uint64_t pending_dispatch_token = 0;
-
-    ~CadViewportSession() {
-        ClearPendingHandles();
-    }
-
-    void ClearPendingHandles() noexcept {
-        std::lock_guard lock(ui_mutex);
-        for (auto& task : ui_queue) {
-            if (task.surface_handle && task.surface_handle != INVALID_HANDLE_VALUE) {
-                CloseHandle(task.surface_handle);
-                task.surface_handle = nullptr;
-            }
-        }
-        ui_queue.clear();
-    }
+    std::weak_ptr<CadViewportSession>* pending_dispatch_user = nullptr;
 
     bool SendMsg(VpMsgKind kind, const void* payload, uint32_t bytes) noexcept {
+        try {
+            ViewportMessage message{kind, std::vector<uint8_t>(bytes), std::nullopt};
+            if (bytes > 0) std::memcpy(message.payload.data(), payload, bytes);
+            if (kind == VpMsgKind::Pointer && bytes == sizeof(VpPointerPayload)) {
+                const auto& pointer = *static_cast<const VpPointerPayload*>(payload);
+                if (pointer.kind == PULSE_VIEWPORT_POINTER_MOVE) message.move_modifiers = pointer.modifiers;
+            }
+            {
+                std::lock_guard lock(write_mutex);
+                if (writer_stopping) return false;
+                if (!write_queue.empty() && write_queue.back().kind == kind &&
+                    (kind == VpMsgKind::Resize || (message.move_modifiers &&
+                     message.move_modifiers == write_queue.back().move_modifiers))) {
+                    write_queue.back() = std::move(message);
+                    return true;
+                }
+                if (write_queue.size() >= 256u) {
+                    writer_stopping = true;
+                    write_queue.clear();
+                    TerminateProcess(worker_proc.h, 1);
+                    write_cv.notify_one();
+                    return false;
+                }
+                write_queue.push_back(std::move(message));
+            }
+            write_cv.notify_one();
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }
+
+    void RunWriterLoop() {
+        UniqueHandle pipe = std::move(pipe_to_worker);
+        for (;;) {
+            ViewportMessage message{VpMsgKind::Shutdown, {}, std::nullopt};
+            {
+                std::unique_lock lock(write_mutex);
+                write_cv.wait(lock, [&] { return writer_stopping || !write_queue.empty(); });
+                if (!writer_stopping) {
+                    message = std::move(write_queue.front());
+                    write_queue.pop_front();
+                }
+            }
+            const VpPipeHeader hdr{kVpPipeMagic, static_cast<uint32_t>(message.kind),
+                static_cast<uint32_t>(message.payload.size()), 0u};
+            if (!WriteExactPipe(pipe.h, &hdr, sizeof(hdr)) ||
+                (!message.payload.empty() && !WriteExactPipe(pipe.h, message.payload.data(), message.payload.size())) ||
+                message.kind == VpMsgKind::Shutdown) break;
+        }
         std::lock_guard lock(write_mutex);
-        if (!pipe_to_worker) return false;
-        VpPipeHeader hdr{kVpPipeMagic, static_cast<uint32_t>(kind), bytes, 0u};
-        if (!WriteExactPipe(pipe_to_worker.h, &hdr, sizeof(hdr))) return false;
-        if (bytes > 0 && payload && !WriteExactPipe(pipe_to_worker.h, payload, bytes)) return false;
-        return true;
+        writer_stopping = true;
+        write_queue.clear();
+    }
+
+    void StopWriter() {
+        {
+            std::lock_guard lock(write_mutex);
+            writer_stopping = true;
+            write_queue.clear();
+        }
+        write_cv.notify_one();
     }
 
     static void PULSE_CALL PumpUiTasks(void* user) {
-        auto* weak_box = static_cast<std::weak_ptr<CadViewportSession>*>(user);
-        std::shared_ptr<CadViewportSession> self;
-        if (weak_box) {
-            self = weak_box->lock();
-            delete weak_box;
-        }
+        std::unique_ptr<std::weak_ptr<CadViewportSession>> weak_box(
+            static_cast<std::weak_ptr<CadViewportSession>*>(user));
+        const auto self = weak_box->lock();
         if (!self) return;
+        {
+            std::lock_guard lock(self->ui_mutex);
+            self->pending_dispatch_user = nullptr;
+            self->pending_dispatch_token = 0;
+        }
 
         for (;;) {
             std::deque<ViewportUiTask> batch;
@@ -544,33 +604,23 @@ struct CadViewportSession : std::enable_shared_from_this<CadViewportSession> {
                 batch.swap(self->ui_queue);
                 if (batch.empty()) {
                     self->ui_pump_scheduled = false;
-                    self->pending_dispatch_token = 0;
                     return;
                 }
             }
-            const bool is_alive = self->alive.load(std::memory_order_acquire);
             for (auto& task : batch) {
-                if (!is_alive) {
-                    if (task.surface_handle && task.surface_handle != INVALID_HANDLE_VALUE) {
-                        CloseHandle(task.surface_handle);
-                    }
-                    continue;
-                }
+                if (!self->alive.load(std::memory_order_acquire)) return;
+                if (task.generation && task.generation != self->active_generation) continue;
                 switch (task.kind) {
                     case VpEvtKind::SurfaceAttached:
                         if (task.surface_handle && self->host.attach_surface) {
                             self->host.attach_surface(
                                 self->host.context,
-                                static_cast<uint64_t>(reinterpret_cast<uintptr_t>(task.surface_handle)),
+                                static_cast<uint64_t>(reinterpret_cast<uintptr_t>(task.surface_handle.h)),
                                 task.width, task.height);
-                        }
-                        if (task.surface_handle && task.surface_handle != INVALID_HANDLE_VALUE) {
-                            CloseHandle(task.surface_handle);
                         }
                         break;
                     case VpEvtKind::Status:
-                        if (self->host.set_status &&
-                            (task.generation == 0 || task.generation == self->active_generation.load(std::memory_order_acquire))) {
+                        if (self->host.set_status) {
                             self->host.set_status(self->host.context, task.state_or_cursor, View(task.text1));
                         }
                         break;
@@ -578,6 +628,9 @@ struct CadViewportSession : std::enable_shared_from_this<CadViewportSession> {
                         if (self->host.set_cursor) {
                             self->host.set_cursor(self->host.context, task.state_or_cursor);
                         }
+                        break;
+                    case VpEvtKind::EscapeState:
+                        self->has_esc_state = task.state_or_cursor != 0;
                         break;
                     case VpEvtKind::Footer:
                         if (self->host.set_footer_hint) {
@@ -595,12 +648,7 @@ struct CadViewportSession : std::enable_shared_from_this<CadViewportSession> {
         bool need_post = false;
         {
             std::lock_guard lock(ui_mutex);
-            if (!alive.load(std::memory_order_acquire)) {
-                if (task.surface_handle && task.surface_handle != INVALID_HANDLE_VALUE) {
-                    CloseHandle(task.surface_handle);
-                }
-                return;
-            }
+            if (!alive.load(std::memory_order_acquire)) return;
             ui_queue.push_back(std::move(task));
             if (!ui_pump_scheduled) {
                 ui_pump_scheduled = true;
@@ -609,22 +657,30 @@ struct CadViewportSession : std::enable_shared_from_this<CadViewportSession> {
         }
         if (need_post && plugin && plugin->dispatch.post) {
             auto* weak_box = new (std::nothrow) std::weak_ptr<CadViewportSession>(shared_from_this());
-            if (!weak_box) return;
+            {
+                std::lock_guard lock(ui_mutex);
+                if (!weak_box) {
+                    ui_pump_scheduled = false;
+                    return;
+                }
+                pending_dispatch_user = weak_box;
+            }
             uint64_t token = 0;
             const PulseStatus st = plugin->dispatch.post(plugin->dispatch.context, PumpUiTasks, weak_box, &token);
             if (st != PULSE_OK) {
                 delete weak_box;
                 std::lock_guard lock(ui_mutex);
                 ui_pump_scheduled = false;
-                pending_dispatch_token = 0;
+                pending_dispatch_user = nullptr;
             } else {
                 std::lock_guard lock(ui_mutex);
-                if (ui_pump_scheduled) pending_dispatch_token = token;
+                if (pending_dispatch_user) pending_dispatch_token = token;
             }
         }
     }
 
     void RunReaderLoop() {
+        bool reported_failure = false;
         for (;;) {
             VpPipeHeader hdr{};
             if (!ReadExactPipe(pipe_from_worker.h, &hdr, sizeof(hdr))) break;
@@ -638,10 +694,14 @@ struct CadViewportSession : std::enable_shared_from_this<CadViewportSession> {
             if (!alive.load(std::memory_order_acquire)) break;
             const auto kind = static_cast<VpEvtKind>(hdr.kind);
             if (kind == VpEvtKind::EscapeState) {
-                if (payload.size() >= sizeof(VpBoolPayload)) {
-                    VpBoolPayload p{};
+                if (payload.size() >= sizeof(VpEscapeStatePayload)) {
+                    VpEscapeStatePayload p{};
                     std::memcpy(&p, payload.data(), sizeof(p));
-                    has_esc_state.store(p.value != 0, std::memory_order_release);
+                    ViewportUiTask task{};
+                    task.kind = VpEvtKind::EscapeState;
+                    task.generation = p.generation;
+                    task.state_or_cursor = p.value;
+                    EnqueueUiTask(std::move(task));
                 }
                 continue;
             }
@@ -655,7 +715,7 @@ struct CadViewportSession : std::enable_shared_from_this<CadViewportSession> {
                         GetCurrentProcess(), &dup, 0, FALSE, DUPLICATE_SAME_ACCESS) && dup) {
                     ViewportUiTask task{};
                     task.kind = VpEvtKind::SurfaceAttached;
-                    task.surface_handle = dup;
+                    task.surface_handle.Reset(dup);
                     task.width = p.width;
                     task.height = p.height;
                     EnqueueUiTask(std::move(task));
@@ -666,9 +726,10 @@ struct CadViewportSession : std::enable_shared_from_this<CadViewportSession> {
                 if (payload.size() >= sizeof(sh) + sh.message_bytes) {
                     ViewportUiTask task{};
                     task.kind = VpEvtKind::Status;
-                    task.generation = sh.generation;
+                    if (sh.for_load != 0) task.generation = sh.generation;
                     task.state_or_cursor = sh.state;
                     task.text1.assign(reinterpret_cast<const char*>(payload.data() + sizeof(sh)), sh.message_bytes);
+                    reported_failure |= sh.for_load == 0 && sh.state == PULSE_VIEWPORT_FAILED;
                     EnqueueUiTask(std::move(task));
                 }
             } else if (kind == VpEvtKind::Cursor && payload.size() >= sizeof(VpCursorPayload)) {
@@ -684,16 +745,17 @@ struct CadViewportSession : std::enable_shared_from_this<CadViewportSession> {
                 if (payload.size() >= sizeof(fh) + fh.status_bytes + fh.hint_bytes) {
                     ViewportUiTask task{};
                     task.kind = VpEvtKind::Footer;
+                    task.generation = fh.generation;
                     task.text1.assign(reinterpret_cast<const char*>(payload.data() + sizeof(fh)), fh.status_bytes);
                     task.text2.assign(reinterpret_cast<const char*>(payload.data() + sizeof(fh) + fh.status_bytes), fh.hint_bytes);
                     EnqueueUiTask(std::move(task));
                 }
             }
         }
-        if (alive.load(std::memory_order_acquire)) {
+        StopWriter();
+        if (!reported_failure && alive.load(std::memory_order_acquire)) {
             ViewportUiTask failed{};
             failed.kind = VpEvtKind::Status;
-            failed.generation = active_generation.load(std::memory_order_acquire);
             failed.state_or_cursor = PULSE_VIEWPORT_FAILED;
             failed.text1 = "3D 渲染进程已退出";
             EnqueueUiTask(std::move(failed));
@@ -776,7 +838,10 @@ struct CadViewportSession : std::enable_shared_from_this<CadViewportSession> {
         UniqueHandle proc(pi.hProcess);
         UniqueHandle thread(pi.hThread);
         if (job_obj) AssignProcessToJobObject(job_obj.h, proc.h);
-        ResumeThread(thread.h);
+        if (ResumeThread(thread.h) == static_cast<DWORD>(-1)) {
+            TerminateProcess(proc.h, 1);
+            return false;
+        }
 
         // Close child pipe ends in parent so EOF propagates cleanly on exit.
         child_in.Reset();
@@ -788,40 +853,60 @@ struct CadViewportSession : std::enable_shared_from_this<CadViewportSession> {
         pipe_from_worker = std::move(parent_in);
 
         auto self = shared_from_this();
-        reader_thread = std::thread([self]() { self->RunReaderLoop(); });
+        writer_thread = std::thread([self]() { self->RunWriterLoop(); });
+        reader_thread = std::thread([self]() {
+            try {
+                self->RunReaderLoop();
+            } catch (...) {
+                self->StopWriter();
+                TerminateProcess(self->worker_proc.h, 1);
+                try {
+                    ViewportUiTask failed{};
+                    failed.state_or_cursor = PULSE_VIEWPORT_FAILED;
+                    failed.text1 = "无法接收 3D 预览数据";
+                    self->EnqueueUiTask(std::move(failed));
+                } catch (...) {
+                }
+            }
+        });
         return true;
     }
 
     void Shutdown() noexcept {
-        alive.store(false, std::memory_order_release);
-        uint64_t token = 0;
-        {
-            std::lock_guard lock(ui_mutex);
-            token = pending_dispatch_token;
-            pending_dispatch_token = 0;
-        }
-        if (token != 0 && plugin && plugin->dispatch.cancel) {
-            plugin->dispatch.cancel(plugin->dispatch.context, token);
-        }
-        SendMsg(VpMsgKind::Shutdown, nullptr, 0);
-        {
-            std::lock_guard lock(write_mutex);
-            pipe_to_worker.Reset();
-        }
+        if (!alive.exchange(false, std::memory_order_acq_rel)) return;
+        StopWriter();
         if (worker_proc) {
             if (WaitForSingleObject(worker_proc.h, 500) != WAIT_OBJECT_0) {
                 TerminateProcess(worker_proc.h, 0);
                 WaitForSingleObject(worker_proc.h, 500);
             }
         }
+        if (writer_thread.joinable()) {
+            CancelSynchronousIo(writer_thread.native_handle());
+            writer_thread.join();
+        }
         if (reader_thread.joinable()) {
             CancelSynchronousIo(reader_thread.native_handle());
             reader_thread.join();
         }
+        pipe_to_worker.Reset();
         pipe_from_worker.Reset();
         worker_proc.Reset();
         job.Reset();
-        ClearPendingHandles();
+        uint64_t token = 0;
+        std::weak_ptr<CadViewportSession>* user = nullptr;
+        {
+            std::lock_guard lock(ui_mutex);
+            token = pending_dispatch_token;
+            user = pending_dispatch_user;
+            pending_dispatch_token = 0;
+            pending_dispatch_user = nullptr;
+            ui_queue.clear();
+        }
+        if (token != 0 && plugin && plugin->dispatch.cancel &&
+            plugin->dispatch.cancel(plugin->dispatch.context, token) == PULSE_OK) {
+            delete user;
+        }
     }
 };
 
@@ -838,40 +923,43 @@ PulseStatus PULSE_CALL ViewportCreateSession(void* user, const PulseViewportSess
     if (plugin.shutting_down.load(std::memory_order_acquire) || !plugin.dispatch.post) {
         return PULSE_ERROR_UNAVAILABLE;
     }
+    std::shared_ptr<CadViewportSession> session;
     try {
-        auto session = std::make_shared<CadViewportSession>();
+        auto handle = std::make_unique<ViewportSessionHandle>();
+        session = std::make_shared<CadViewportSession>();
         session->plugin = &plugin;
         session->host = init->host;
-        if (!session->LaunchWorker(init->width, init->height, init->dpi_scale, init->dark_theme != 0)) {
+        const float dpi = std::isfinite(init->dpi_scale) ? init->dpi_scale : 1.0f;
+        if (!session->LaunchWorker(init->width, init->height, dpi, init->dark_theme != 0)) {
             session->Shutdown();
             return PULSE_ERROR_INITIALIZATION;
         }
-        auto* handle = new (std::nothrow) ViewportSessionHandle{std::move(session)};
-        if (!handle) {
-            return PULSE_ERROR_INITIALIZATION;
-        }
-        *out_session = handle;
+        handle->session = std::move(session);
+        *out_session = handle.release();
         return PULSE_OK;
     } catch (...) {
+        if (session) session->Shutdown();
         return PULSE_ERROR_INITIALIZATION;
     }
 }
 
 PulseStatus PULSE_CALL ViewportLoadFile(void* ptr, const PulseViewportFile* file) {
-    if (!ptr || !file || file->size < sizeof(*file) || !file->path.data || file->path.length == 0) {
+    if (!ptr || !file || file->size < sizeof(*file) || !file->path.data || file->path.length == 0 ||
+        file->path.length > kVpMaxPayloadBytes - sizeof(VpLoadFileHeader) ||
+        std::memchr(file->path.data, '\0', file->path.length)) {
         return PULSE_ERROR_ARGUMENT;
     }
     auto& session = *static_cast<ViewportSessionHandle*>(ptr)->session;
     if (!session.alive.load(std::memory_order_acquire)) return PULSE_ERROR_STATE;
     try {
-        session.active_generation.store(file->generation, std::memory_order_release);
-        session.has_esc_state.store(false, std::memory_order_release);
         std::vector<uint8_t> buf(sizeof(VpLoadFileHeader) + file->path.length);
         VpLoadFileHeader hdr{file->generation, file->path.length, 0u};
         std::memcpy(buf.data(), &hdr, sizeof(hdr));
         std::memcpy(buf.data() + sizeof(hdr), file->path.data, file->path.length);
-        return session.SendMsg(VpMsgKind::LoadFile, buf.data(), static_cast<uint32_t>(buf.size()))
-            ? PULSE_OK : PULSE_ERROR_STATE;
+        if (!session.SendMsg(VpMsgKind::LoadFile, buf.data(), static_cast<uint32_t>(buf.size()))) return PULSE_ERROR_STATE;
+        session.active_generation = file->generation;
+        session.has_esc_state = false;
+        return PULSE_OK;
     } catch (...) {
         return PULSE_ERROR_INITIALIZATION;
     }
@@ -880,6 +968,10 @@ PulseStatus PULSE_CALL ViewportLoadFile(void* ptr, const PulseViewportFile* file
 void PULSE_CALL ViewportCancelLoad(void* ptr, uint64_t generation) {
     if (!ptr) return;
     auto& session = *static_cast<ViewportSessionHandle*>(ptr)->session;
+    if (session.active_generation == generation) {
+        session.active_generation.reset();
+        session.has_esc_state = false;
+    }
     VpCancelLoadPayload p{generation};
     session.SendMsg(VpMsgKind::CancelLoad, &p, sizeof(p));
 }
@@ -887,7 +979,7 @@ void PULSE_CALL ViewportCancelLoad(void* ptr, uint64_t generation) {
 void PULSE_CALL ViewportResize(void* ptr, uint32_t width, uint32_t height, float dpi_scale) {
     if (!ptr) return;
     auto& session = *static_cast<ViewportSessionHandle*>(ptr)->session;
-    VpResizePayload p{width, height, dpi_scale, 0u};
+    VpResizePayload p{width, height, std::isfinite(dpi_scale) ? dpi_scale : 1.0f, 0u};
     session.SendMsg(VpMsgKind::Resize, &p, sizeof(p));
 }
 
@@ -909,7 +1001,9 @@ uint32_t PULSE_CALL ViewportOnPointer(void* ptr, const PulseViewportPointerEvent
     if (!ptr || !event || event->size < sizeof(*event)) return 0u;
     auto& session = *static_cast<ViewportSessionHandle*>(ptr)->session;
     VpPointerPayload p{event->kind, event->button, event->modifiers, event->x, event->y, event->wheel_delta};
-    session.SendMsg(VpMsgKind::Pointer, &p, sizeof(p));
+    if (!std::isfinite(p.x) || !std::isfinite(p.y) || !session.SendMsg(VpMsgKind::Pointer, &p, sizeof(p))) {
+        return event->kind == PULSE_VIEWPORT_POINTER_UP ? PULSE_VIEWPORT_EVENT_RELEASE_CAPTURE : 0u;
+    }
     switch (event->kind) {
         case PULSE_VIEWPORT_POINTER_DOWN:
             if (event->button == PULSE_VIEWPORT_BUTTON_LEFT ||
@@ -922,7 +1016,10 @@ uint32_t PULSE_CALL ViewportOnPointer(void* ptr, const PulseViewportPointerEvent
             if (event->button == PULSE_VIEWPORT_BUTTON_LEFT ||
                 event->button == PULSE_VIEWPORT_BUTTON_RIGHT ||
                 event->button == PULSE_VIEWPORT_BUTTON_MIDDLE) {
-                return PULSE_VIEWPORT_EVENT_HANDLED | PULSE_VIEWPORT_EVENT_RELEASE_CAPTURE;
+                const bool any_button_held = (event->modifiers &
+                    (PULSE_VIEWPORT_MOD_LBUTTON | PULSE_VIEWPORT_MOD_RBUTTON | PULSE_VIEWPORT_MOD_MBUTTON)) != 0;
+                return any_button_held ? PULSE_VIEWPORT_EVENT_HANDLED :
+                    PULSE_VIEWPORT_EVENT_HANDLED | PULSE_VIEWPORT_EVENT_RELEASE_CAPTURE;
             }
             return 0u;
         case PULSE_VIEWPORT_POINTER_DBLCLK:
@@ -943,11 +1040,13 @@ uint32_t PULSE_CALL ViewportOnKey(void* ptr, const PulseViewportKeyEvent* event)
     const uint32_t vk = event->vk;
     bool handled = false;
     if (vk == VK_ESCAPE) {
-        if (session.has_esc_state.exchange(false, std::memory_order_acq_rel)) {
+        if (session.has_esc_state) {
+            session.has_esc_state = false;
             handled = true;
         }
     } else if ((vk >= '0' && vk <= '7') || (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD7) ||
-               vk == 'R' || vk == 'W' || vk == 'E' || vk == 'B' || vk == 'T' || vk == 'P' ||
+               vk == 'R' || vk == 'W' || vk == 'E' || vk == 'B' || vk == 'H' ||
+               (vk == 'T' && (event->modifiers & PULSE_VIEWPORT_MOD_SHIFT) != 0) ||
                vk == 'X' || vk == 'Y' || vk == 'Z' ||
                vk == VK_OEM_PLUS || vk == VK_ADD || vk == VK_OEM_MINUS || vk == VK_SUBTRACT) {
         handled = true;
@@ -955,8 +1054,7 @@ uint32_t PULSE_CALL ViewportOnKey(void* ptr, const PulseViewportKeyEvent* event)
     if (!handled) return 0u;
 
     VpKeyPayload p{event->kind, event->vk, event->modifiers, event->repeat};
-    session.SendMsg(VpMsgKind::Key, &p, sizeof(p));
-    return 1u;
+    return session.SendMsg(VpMsgKind::Key, &p, sizeof(p)) ? 1u : 0u;
 }
 
 void PULSE_CALL ViewportDestroySession(void* ptr) {

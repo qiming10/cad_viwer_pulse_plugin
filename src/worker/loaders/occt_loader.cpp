@@ -73,6 +73,19 @@ namespace {
 constexpr Color4 kDefaultCadColor{0.68f, 0.75f, 0.82f, 1.0f};
 constexpr Color4 kDefaultEdgeColor{0.15f, 0.19f, 0.25f, 0.80f};
 
+class XcafDocument {
+public:
+    XcafDocument() { app_->NewDocument("MDTV-XCAF", document); }
+    ~XcafDocument() { if (!document.IsNull()) app_->Close(document); }
+    XcafDocument(const XcafDocument&) = delete;
+    XcafDocument& operator=(const XcafDocument&) = delete;
+
+    Handle(TDocStd_Document) document;
+
+private:
+    Handle(XCAFApp_Application) app_ = XCAFApp_Application::GetApplication();
+};
+
 std::string PathToUtf8String(const std::filesystem::path& path) {
     const auto u8 = path.u8string();
     return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
@@ -114,7 +127,7 @@ bool IsStrictUtf8(const uint8_t* data, size_t size, bool& has_non_ascii) noexcep
 
 #ifdef _WIN32
 std::string DecodeCodePageToUtf8(const std::string& raw, UINT codepage) {
-    const DWORD flags = (codepage == CP_UTF8) ? MB_ERR_INVALID_CHARS : 0;
+    const DWORD flags = MB_ERR_INVALID_CHARS;
     const int wlen = MultiByteToWideChar(codepage, flags, raw.data(), static_cast<int>(raw.size()), nullptr, 0);
     if (wlen <= 0) return {};
     std::wstring wide(static_cast<size_t>(wlen), L'\0');
@@ -127,33 +140,34 @@ std::string DecodeCodePageToUtf8(const std::string& raw, UINT codepage) {
 }
 #endif
 
-std::string ExtendedToUtf8(const TCollection_ExtendedString& ext) {
+std::string ExtendedToUtf8(const TCollection_ExtendedString& ext, bool legacy_iges_label) {
     const Standard_Integer nchars = ext.Length();
     if (nchars <= 0) return {};
 
 #ifdef _WIN32
-    // Fallback for legacy IGES/STEP readers that widen raw 8-bit GBK/UTF-8 bytes as ISO-8859-1.
-    bool all_latin1 = true;
-    bool has_high_byte = false;
-    std::string raw_bytes;
-    raw_bytes.reserve(static_cast<size_t>(nchars));
-    for (Standard_Integer i = 1; i <= nchars; ++i) {
-        const Standard_ExtCharacter ch = ext.Value(i);
-        if (ch > 0x00FFu) {
-            all_latin1 = false;
-            break;
+    // Legacy IGES labels can contain raw bytes widened by OCCT. STEP has already been decoded.
+    if (legacy_iges_label) {
+        bool all_latin1 = true;
+        bool has_high_byte = false;
+        std::string raw_bytes;
+        raw_bytes.reserve(static_cast<size_t>(nchars));
+        for (Standard_Integer i = 1; i <= nchars; ++i) {
+            const Standard_ExtCharacter ch = ext.Value(i);
+            if (ch > 0x00FFu) {
+                all_latin1 = false;
+                break;
+            }
+            if (ch >= 0x0080u) has_high_byte = true;
+            raw_bytes.push_back(static_cast<char>(ch & 0xFFu));
         }
-        if (ch >= 0x0080u) has_high_byte = true;
-        raw_bytes.push_back(static_cast<char>(ch & 0xFFu));
-    }
-    if (all_latin1 && has_high_byte) {
-        bool dummy = false;
-        if (IsStrictUtf8(reinterpret_cast<const uint8_t*>(raw_bytes.data()), raw_bytes.size(), dummy)) {
-            return raw_bytes;
-        }
-        std::string gbk_utf8 = DecodeCodePageToUtf8(raw_bytes, 936u); // GBK / CP936
-        if (!gbk_utf8.empty()) {
-            return gbk_utf8;
+        if (all_latin1 && has_high_byte) {
+            bool dummy = false;
+            if (IsStrictUtf8(reinterpret_cast<const uint8_t*>(raw_bytes.data()), raw_bytes.size(), dummy)) {
+                return raw_bytes;
+            }
+            if (std::string utf8 = DecodeCodePageToUtf8(raw_bytes, 936u); !utf8.empty()) {
+                return utf8;
+            }
         }
     }
 #endif
@@ -167,11 +181,11 @@ std::string ExtendedToUtf8(const TCollection_ExtendedString& ext) {
     return out;
 }
 
-std::string ReadLabelName(const TDF_Label& label) {
+std::string ReadLabelName(const TDF_Label& label, bool legacy_iges_label) {
     if (label.IsNull()) return {};
     Handle(TDataStd_Name) attr;
     if (label.FindAttribute(TDataStd_Name::GetID(), attr) && !attr.IsNull()) {
-        std::string s = ExtendedToUtf8(attr->Get());
+        std::string s = ExtendedToUtf8(attr->Get(), legacy_iges_label);
         while (!s.empty() && (s.back() == ' ' || s.back() == '\r' || s.back() == '\n' || s.back() == '\t')) {
             s.pop_back();
         }
@@ -261,12 +275,13 @@ void CollectXcafHierarchy(
     const Color4& inherited_color,
     int32_t parent_tree_idx,
     const std::string& ref_name_override,
+    bool legacy_iges_label,
     CadMesh& out_mesh,
     std::vector<PartInput>& out_parts) {
     if (label.IsNull()) return;
 
     const Color4 cur_color = ResolveLabelColor(color_tool, label, inherited_color);
-    std::string label_name = ReadLabelName(label);
+    std::string label_name = ReadLabelName(label, legacy_iges_label);
     if (label_name.empty()) {
         label_name = ref_name_override;
     }
@@ -275,9 +290,9 @@ void CollectXcafHierarchy(
         TDF_Label ref_label;
         if (shape_tool->GetReferredShape(label, ref_label)) {
             const TopLoc_Location next_loc = parent_loc * shape_tool->GetLocation(label);
-            std::string chosen_name = !label_name.empty() ? label_name : ReadLabelName(ref_label);
+            std::string chosen_name = !label_name.empty() ? label_name : ReadLabelName(ref_label, legacy_iges_label);
             CollectXcafHierarchy(shape_tool, color_tool, ref_label, next_loc, cur_color,
-                parent_tree_idx, chosen_name, out_mesh, out_parts);
+                parent_tree_idx, chosen_name, legacy_iges_label, out_mesh, out_parts);
         }
         return;
     }
@@ -289,7 +304,7 @@ void CollectXcafHierarchy(
         shape_tool->GetComponents(label, comps);
         for (Standard_Integer i = 1; i <= comps.Length(); ++i) {
             CollectXcafHierarchy(shape_tool, color_tool, comps.Value(i), parent_loc, cur_color,
-                asm_node, {}, out_mesh, out_parts);
+                asm_node, {}, legacy_iges_label, out_mesh, out_parts);
         }
         return;
     }
@@ -556,7 +571,6 @@ void TessellateParts(
     const double linear_deflection = (std::clamp)(diag * 0.0018, 1e-4, 3.0);
     const double angular_deflection = 0.24;
     BRepMesh_IncrementalMesh mesher(whole, linear_deflection, Standard_False, angular_deflection, Standard_True);
-    mesher.Perform();
 
     for (const auto& p : parts) {
         if (!p.shape.IsNull()) {
@@ -569,7 +583,8 @@ void TessellateParts(
     out_mesh.EnsureTreePopulated(root_name);
 }
 
-void ExtractXcafDocument(const Handle(TDocStd_Document)& doc, const std::string& file_stem, CadMesh& out_mesh) {
+void ExtractXcafDocument(const Handle(TDocStd_Document)& doc, const std::string& file_stem,
+                         bool legacy_iges_labels, CadMesh& out_mesh) {
     Handle(XCAFDoc_ShapeTool) shape_tool = XCAFDoc_DocumentTool::ShapeTool(doc->Main());
     Handle(XCAFDoc_ColorTool) color_tool = XCAFDoc_DocumentTool::ColorTool(doc->Main());
     TDF_LabelSequence free_shapes;
@@ -579,7 +594,7 @@ void ExtractXcafDocument(const Handle(TDocStd_Document)& doc, const std::string&
     std::vector<PartInput> parts;
     for (Standard_Integer i = 1; i <= free_shapes.Length(); ++i) {
         CollectXcafHierarchy(shape_tool, color_tool, free_shapes.Value(i), TopLoc_Location(),
-            kDefaultCadColor, root_idx, {}, out_mesh, parts);
+            kDefaultCadColor, root_idx, {}, legacy_iges_labels, out_mesh, parts);
     }
     TessellateParts(parts, color_tool, file_stem, out_mesh);
 }
@@ -642,9 +657,7 @@ WorkerStatus LoadOcctFile(const std::filesystem::path& path, OcctFormat format, 
             }
 #endif
 
-            Handle(TDocStd_Document) doc;
-            Handle(XCAFApp_Application) app = XCAFApp_Application::GetApplication();
-            app->NewDocument("MDTV-XCAF", doc);
+            XcafDocument xcaf;
 
             STEPCAFControl_Reader caf_reader;
             caf_reader.SetColorMode(Standard_True);
@@ -656,8 +669,8 @@ WorkerStatus LoadOcctFile(const std::filesystem::path& path, OcctFormat format, 
                 if (Handle(StepData_StepModel) sm = caf_reader.ChangeReader().StepModel(); !sm.IsNull()) {
                     sm->SetSourceCodePage(Resource_FormatType_UTF8);
                 }
-                if (caf_reader.Transfer(doc)) {
-                    ExtractXcafDocument(doc, file_stem, out_mesh);
+                if (caf_reader.Transfer(xcaf.document)) {
+                    ExtractXcafDocument(xcaf.document, file_stem, false, out_mesh);
                     if (!out_mesh.Empty()) {
                         return WorkerStatus::Ok;
                     }
@@ -682,16 +695,14 @@ WorkerStatus LoadOcctFile(const std::filesystem::path& path, OcctFormat format, 
         if (format == OcctFormat::Iges) {
             out_mesh.format = "IGES";
             const std::string utf8_path = PathToUtf8String(path);
-            Handle(TDocStd_Document) doc;
-            Handle(XCAFApp_Application) app = XCAFApp_Application::GetApplication();
-            app->NewDocument("MDTV-XCAF", doc);
+            XcafDocument xcaf;
 
             IGESCAFControl_Reader caf_reader;
             caf_reader.SetColorMode(Standard_True);
             caf_reader.SetNameMode(Standard_True);
             caf_reader.SetLayerMode(Standard_False);
-            if (caf_reader.ReadFile(utf8_path.c_str()) == IFSelect_RetDone && caf_reader.Transfer(doc)) {
-                ExtractXcafDocument(doc, file_stem, out_mesh);
+            if (caf_reader.ReadFile(utf8_path.c_str()) == IFSelect_RetDone && caf_reader.Transfer(xcaf.document)) {
+                ExtractXcafDocument(xcaf.document, file_stem, true, out_mesh);
                 if (!out_mesh.Empty()) {
                     return WorkerStatus::Ok;
                 }
@@ -752,9 +763,8 @@ bool GenerateOcctTestFixtures(const std::filesystem::path& output_dir, std::stri
         }
         // 2. Named XCAF STEP assembly with distinct part colors
         {
-            Handle(TDocStd_Document) doc;
-            Handle(XCAFApp_Application) app = XCAFApp_Application::GetApplication();
-            app->NewDocument("MDTV-XCAF", doc);
+            XcafDocument xcaf;
+            const auto& doc = xcaf.document;
             Handle(XCAFDoc_ShapeTool) st = XCAFDoc_DocumentTool::ShapeTool(doc->Main());
             Handle(XCAFDoc_ColorTool) ct = XCAFDoc_DocumentTool::ColorTool(doc->Main());
 
@@ -767,7 +777,7 @@ bool GenerateOcctTestFixtures(const std::filesystem::path& output_dir, std::stri
                 ct->SetColor(p, Quantity_Color(r, g, b, Quantity_TOC_RGB), XCAFDoc_ColorSurf);
                 st->AddComponent(asm_label, p, TopLoc_Location());
             };
-            add_part(base_plate, "Base_Flange", 0.56, 0.65, 0.76);
+            add_part(base_plate, "Café", 0.56, 0.65, 0.76);
             add_part(center_sleeve, "Center_Sleeve", 0.72, 0.78, 0.84);
             add_part(pin_left, "Locating_Pin_Left", 0.82, 0.66, 0.42);
             add_part(pin_right, "Locating_Pin_Right", 0.82, 0.66, 0.42);

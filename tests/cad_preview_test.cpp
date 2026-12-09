@@ -13,6 +13,7 @@
 #include <dxgi.h>
 #include <wrl/client.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
@@ -24,6 +25,7 @@
 #include <map>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -227,6 +229,22 @@ bool WriteSampleBinaryStl(const std::filesystem::path& path) {
     return static_cast<bool>(out);
 }
 
+bool WriteOrientedPlateStl(const std::filesystem::path& path, bool front_face, bool truncated = false) {
+    std::ofstream out(path);
+    const char* vertices[] = {"-2 -2 0", "2 -2 0", "2 2 0", "-2 2 0"};
+    out << "solid plate\n";
+    for (int corner = 1; corner <= 2; ++corner) {
+        out << "facet normal 0 0 " << (front_face ? 1 : -1) << "\nouter loop\n"
+            << "vertex " << vertices[0] << '\n'
+            << "vertex " << vertices[front_face ? corner : corner + 1] << '\n'
+            << "vertex " << vertices[front_face ? corner + 1 : corner] << "\nendloop\n";
+        if (truncated && corner == 2) return static_cast<bool>(out);
+        out << "endfacet\n";
+    }
+    out << "endsolid plate\n";
+    return static_cast<bool>(out);
+}
+
 bool WriteBmp(const std::filesystem::path& path, uint32_t w, uint32_t h, const std::vector<uint8_t>& bgra) {
     BITMAPFILEHEADER fh{};
     fh.bfType = 0x4D42;
@@ -371,6 +389,66 @@ int main() {
         return 10;
     }
     std::printf("[PASS] Pre-cancelled request exited cleanly with PULSE_ERROR_STATE\n");
+
+    for (const bool front_face : {true, false}) {
+        const auto plate = dir / (front_face ? L"face_front.stl" : L"face_back.stl");
+        const auto plate_path = plate.u8string();
+        MockRequestState rendered_plate;
+        PulsePreviewRequest plate_req = req;
+        plate_req.path = {reinterpret_cast<const char*>(plate_path.data()), static_cast<uint32_t>(plate_path.size())};
+        plate_req.context = &rendered_plate;
+        if (!WriteOrientedPlateStl(plate, front_face)) {
+            std::fprintf(stderr, "[FAIL] Could not write oriented STL plate\n");
+            plugin.destroy(plugin.instance);
+            return 24;
+        }
+        plate_req.size_bytes = std::filesystem::file_size(plate);
+        if (stl_provider.callback(stl_provider.user, &plate_req) != PULSE_OK || !rendered_plate.published) {
+            std::fprintf(stderr, "[FAIL] Could not render oriented STL plate\n");
+            plugin.destroy(plugin.instance);
+            return 24;
+        }
+        const size_t center = static_cast<size_t>(rendered_plate.stride) * (rendered_plate.height / 2) +
+            4u * (rendered_plate.width / 2);
+        const int blue = rendered_plate.pixels.at(center);
+        const int red = rendered_plate.pixels.at(center + 2);
+        int low_red = red;
+        int high_red = red;
+        for (size_t x = 1; x < 12; ++x) {
+            const int sample = rendered_plate.pixels.at(center + x * 4 + 2);
+            low_red = (std::min)(low_red, sample);
+            high_red = (std::max)(high_red, sample);
+        }
+        const int contrast = high_red - low_red;
+        const bool expected_face = front_face ? blue - red >= 20 && contrast < 20 : red - blue >= 40 && contrast >= 40;
+        if (!expected_face) {
+            std::fprintf(stderr, "[FAIL] STL %s face shading (red=%d, blue=%d, stripe contrast=%d)\n",
+                front_face ? "front" : "back", red, blue, contrast);
+            plugin.destroy(plugin.instance);
+            return 24;
+        }
+    }
+    std::printf("[PASS] Opposite STL windings render as a solid blue-gray front and hatched red back\n");
+
+    const auto truncated_stl = dir / L"truncated.stl";
+    const auto truncated_path = truncated_stl.u8string();
+    MockRequestState truncated_result;
+    PulsePreviewRequest truncated_req = req;
+    truncated_req.path = {reinterpret_cast<const char*>(truncated_path.data()),
+        static_cast<uint32_t>(truncated_path.size())};
+    truncated_req.context = &truncated_result;
+    if (!WriteOrientedPlateStl(truncated_stl, true, true)) {
+        plugin.destroy(plugin.instance);
+        return 27;
+    }
+    truncated_req.size_bytes = std::filesystem::file_size(truncated_stl);
+    if (stl_provider.callback(stl_provider.user, &truncated_req) != PULSE_ERROR_UNAVAILABLE ||
+        truncated_result.published) {
+        std::fprintf(stderr, "[FAIL] The worker published a truncated ASCII STL\n");
+        plugin.destroy(plugin.instance);
+        return 27;
+    }
+    std::printf("[PASS] The worker rejects a truncated ASCII STL instead of publishing its partial mesh\n");
 
 #if defined(PULSE_CAD_HAS_OCCT) && PULSE_CAD_HAS_OCCT
     // 4. Generate and test real STEP / IGES / BREP fixtures via OpenCASCADE 7.9.1
@@ -619,6 +697,32 @@ int main() {
             plugin.destroy(plugin.instance);
             return 20;
         }
+        const std::pair<uint32_t, uint32_t> pan_buttons[] = {
+            {PULSE_VIEWPORT_BUTTON_RIGHT, PULSE_VIEWPORT_MOD_RBUTTON},
+            {PULSE_VIEWPORT_BUTTON_MIDDLE, PULSE_VIEWPORT_MOD_MBUTTON},
+        };
+        for (const auto& [button, modifier] : pan_buttons) {
+            const PulseViewportPointerEvent pan_down{sizeof(pan_down), PULSE_VIEWPORT_POINTER_DOWN, button,
+                PULSE_VIEWPORT_MOD_LBUTTON | modifier, 260.0f, 220.0f, 0, 0};
+            const PulseViewportPointerEvent left_up{sizeof(left_up), PULSE_VIEWPORT_POINTER_UP,
+                PULSE_VIEWPORT_BUTTON_LEFT, modifier, 260.0f, 220.0f, 0, 0};
+            const PulseViewportPointerEvent pan_move{sizeof(pan_move), PULSE_VIEWPORT_POINTER_MOVE,
+                PULSE_VIEWPORT_BUTTON_NONE, modifier, 290.0f, 240.0f, 0, 0};
+            const PulseViewportPointerEvent pan_up{sizeof(pan_up), PULSE_VIEWPORT_POINTER_UP, button,
+                0, 290.0f, 240.0f, 0, 0};
+            vp_prov.on_pointer(vp_session, &down);
+            if ((vp_prov.on_pointer(vp_session, &pan_down) & PULSE_VIEWPORT_EVENT_CAPTURE) == 0 ||
+                vp_prov.on_pointer(vp_session, &left_up) != PULSE_VIEWPORT_EVENT_HANDLED ||
+                (vp_prov.on_pointer(vp_session, &pan_move) & PULSE_VIEWPORT_EVENT_HANDLED) == 0 ||
+                (vp_prov.on_pointer(vp_session, &pan_up) & PULSE_VIEWPORT_EVENT_RELEASE_CAPTURE) == 0) {
+                std::fprintf(stderr, "[FAIL] Pan button %u did not keep capture until its release\n",
+                    static_cast<unsigned>(button));
+                vp_prov.destroy_session(vp_session);
+                plugin.destroy(plugin.instance);
+                return 25;
+            }
+        }
+        std::printf("[PASS] Right and middle pan keep pointer capture across left release\n");
         vp_prov.resize(vp_session, 800, 600, 1.5f);
         vp_prov.set_theme(vp_session, 0u);
 
@@ -648,8 +752,111 @@ int main() {
         }
         std::printf("[PASS] Viewport pointer drag/wheel, resize, theme, explode and 2-stage Esc negotiation passed\n");
 
+        const auto click = [&](float x, float y) {
+            const PulseViewportPointerEvent press{sizeof(press), PULSE_VIEWPORT_POINTER_DOWN,
+                PULSE_VIEWPORT_BUTTON_LEFT, PULSE_VIEWPORT_MOD_LBUTTON, x, y, 0, 0};
+            const PulseViewportPointerEvent release{sizeof(release), PULSE_VIEWPORT_POINTER_UP,
+                PULSE_VIEWPORT_BUTTON_LEFT, 0, x, y, 0, 0};
+            vp_prov.on_pointer(vp_session, &press);
+            vp_prov.on_pointer(vp_session, &release);
+        };
+        const auto footer_has = [&](const char* value) {
+            return wait_until([&] { return sink.footer_status.find(value) != std::string::npos; }, 2000);
+        };
+        const auto key = [&](uint32_t vk, uint32_t modifiers = 0, uint32_t repeat = 0) {
+            const PulseViewportKeyEvent event{sizeof(event), PULSE_VIEWPORT_KEY_DOWN, vk, modifiers, repeat, 0};
+            return vp_prov.on_key(vp_session, &event);
+        };
+        constexpr uint32_t shift = PULSE_VIEWPORT_MOD_SHIFT;
+        bool projection_ok = footer_has(" · 正交") && key('P') == 0u && key('T') == 0u;
+        click(750.0f, 563.0f);
+        projection_ok = footer_has(" · 透视") && projection_ok;
+        click(670.0f, 563.0f);
+        projection_ok = footer_has(" · 正交") && projection_ok;
+        if (!projection_ok) {
+            std::fprintf(stderr, "[FAIL] Viewport projection control or shortcut ownership failed (footer=%s)\n",
+                sink.footer_status.c_str());
+            vp_prov.destroy_session(vp_session);
+            plugin.destroy(plugin.instance);
+            return 27;
+        }
+        std::printf("[PASS] Viewport defaults to orthographic and the projection control switches both ways. P and T pass to Pulse\n");
+        vp_prov.resize(vp_session, 330, 600, 1.5f);
+        click(30.0f, 26.0f);   // The compact panel used to show an inert button here.
+        click(110.0f, 124.0f);
+        click(120.0f, 27.0f);
+        const bool compact_hide = footer_has("已隐藏");
+        click(292.0f, 563.0f);
+        const bool compact_perspective = footer_has(" · 透视");
+        click(240.0f, 563.0f);
+        if (!compact_hide || !compact_perspective || !footer_has(" · 正交")) {
+            std::fprintf(stderr, "[FAIL] Compact viewport tree, visibility, or projection control failed\n");
+            vp_prov.destroy_session(vp_session);
+            plugin.destroy(plugin.instance);
+            return 26;
+        }
+        click(120.0f, 27.0f);  // Restore the part.
+        click(178.0f, 27.0f);  // Close the compact tree.
+        vp_prov.resize(vp_session, 800, 600, 1.5f);
+        // At 800 x 600 and 150% DPI the narrow tree takes 288 px.
+        const bool tree_key = key('T', shift) == 1u && key('T', shift, 1) == 1u;
+        click(110.0f, 124.0f); // First STL part under the root.
+        click(200.0f, 27.0f);  // Hide the selected part.
+        bool visibility_ok = footer_has("已隐藏");
+        click(200.0f, 27.0f);  // Restore the individual part.
+        visibility_ok = wait_until([&] { return sink.footer_status.find("隐藏") == std::string::npos; }, 2000) &&
+            visibility_ok;
+        click(200.0f, 27.0f);
+        visibility_ok = footer_has("已隐藏") && visibility_ok;
+        click(110.0f, 79.0f);  // Root reflects the hidden child.
+        visibility_ok = footer_has("部分隐藏") && visibility_ok;
+        click(200.0f, 27.0f);  // Hide the remaining children.
+        visibility_ok = footer_has("已隐藏") && visibility_ok;
+        click(200.0f, 27.0f);  // Show the whole root again.
+        visibility_ok = wait_until([&] {
+            return sink.footer_status.find("选中: STL 网格模型") != std::string::npos &&
+                sink.footer_status.find("隐藏") == std::string::npos;
+        }, 2000) && visibility_ok;
+        if (!visibility_ok || !tree_key) {
+            std::fprintf(stderr, "[FAIL] Assembly-tree hide/show or mixed visibility failed (footer=%s)\n",
+                sink.footer_status.c_str());
+            vp_prov.destroy_session(vp_session);
+            plugin.destroy(plugin.instance);
+            return 26;
+        }
+        std::printf("[PASS] Shift+T opens the tree once and the tree hides or restores a part or assembly\n");
+
+        click(110.0f, 124.0f);
+        bool hide_keys_ok = key('H') == 1u && footer_has("已隐藏");
+        // H never shows a hidden selection. Then select the root to confirm the sibling stayed visible.
+        hide_keys_ok = (key('H') == 1u) && hide_keys_ok;
+        click(110.0f, 79.0f);
+        hide_keys_ok = footer_has("部分隐藏") && hide_keys_ok;
+        hide_keys_ok = (key('H', shift) == 1u) && wait_until([&] {
+            return sink.footer_status.find("隐藏") == std::string::npos;
+        }, 2000) && hide_keys_ok;
+        hide_keys_ok = (key('H', shift) == 1u && key('H', shift, 1) == 1u) && footer_has("全部隐藏") && hide_keys_ok;
+        hide_keys_ok = (key('H', shift) == 1u) && wait_until([&] {
+            return sink.footer_status.find("隐藏") == std::string::npos;
+        }, 2000) && hide_keys_ok;
+        if (!hide_keys_ok) {
+            std::fprintf(stderr, "[FAIL] Hide shortcuts failed (footer=%s)\n", sink.footer_status.c_str());
+            vp_prov.destroy_session(vp_session);
+            plugin.destroy(plugin.instance);
+            return 28;
+        }
+        std::printf("[PASS] H only hides the selection. Shift+H restores a mixed assembly, then toggles all without key repeats\n");
+
 #if PULSE_CAD_HAS_OCCT
         // Reuse the SAME resident worker session to switch from STL to STEP.
+        click(200.0f, 27.0f);  // Keep the STL assembly hidden across the switch.
+        click(750.0f, 563.0f);
+        if (!footer_has("已隐藏") || !footer_has(" · 透视")) {
+            std::fprintf(stderr, "[FAIL] Could not hide STL assembly and switch to perspective before loading STEP\n");
+            vp_prov.destroy_session(vp_session);
+            plugin.destroy(plugin.instance);
+            return 26;
+        }
         const auto step_in = dir / L"sample_fixture_中文.step";
         const auto step_u8_raw = step_in.u8string();
         const std::string step_u8(reinterpret_cast<const char*>(step_u8_raw.data()), step_u8_raw.size());
@@ -659,16 +866,62 @@ int main() {
         vp_file.size_bytes = static_cast<uint64_t>(std::filesystem::file_size(step_in));
         vp_file.generation = 2;
         if (vp_prov.load_file(vp_session, &vp_file) != PULSE_OK ||
-            !wait_until([&] { return sink.state == PULSE_VIEWPORT_READY && sink.footer_status.find("STEP") != std::string::npos; }, 10000)) {
+            !wait_until([&] { return sink.state == PULSE_VIEWPORT_READY &&
+                sink.footer_status.find("STEP") != std::string::npos &&
+                sink.footer_status.find(" · 正交") != std::string::npos; }, 10000)) {
             std::fprintf(stderr, "[FAIL] Resident session switch STL -> STEP failed (state=%u, footer=%s)\n",
                 sink.state, sink.footer_status.c_str());
             vp_prov.destroy_session(vp_session);
             plugin.destroy(plugin.instance);
             return 23;
         }
+        click(110.0f, 79.0f);  // The root of the newly loaded STEP assembly.
+        if (!footer_has("选中:") || sink.footer_status.find("隐藏") != std::string::npos) {
+            std::fprintf(stderr, "[FAIL] STEP inherited hidden parts from STL (footer=%s)\n",
+                sink.footer_status.c_str());
+            vp_prov.destroy_session(vp_session);
+            plugin.destroy(plugin.instance);
+            return 26;
+        }
+        click(110.0f, 160.0f);
+        if (!footer_has("Café")) {
+            std::fprintf(stderr, "[FAIL] STEP part name lost its accented character (footer=%s)\n",
+                sink.footer_status.c_str());
+            vp_prov.destroy_session(vp_session);
+            plugin.destroy(plugin.instance);
+            return 29;
+        }
         std::printf("[PASS] Resident viewport session switched STL -> STEP seamlessly (footer: %s)\n",
             sink.footer_status.c_str());
 #endif
+
+        sink.state = 0;
+        sink.footer_status.clear();
+        vp_file.path = {stl_u8.data(), static_cast<uint32_t>(stl_u8.size())};
+        vp_file.size_bytes = std::filesystem::file_size(sample_stl);
+        vp_file.generation = 0;
+        if (vp_prov.load_file(vp_session, &vp_file) != PULSE_OK) {
+            std::fprintf(stderr, "[FAIL] Could not start load before cancellation\n");
+            vp_prov.destroy_session(vp_session);
+            plugin.destroy(plugin.instance);
+            return 28;
+        }
+        vp_prov.cancel_load(vp_session, vp_file.generation);
+        if (wait_until([&] { return sink.state != 0 || !sink.footer_status.empty(); }, 450)) {
+            std::fprintf(stderr, "[FAIL] Cancelled viewport load published state or footer data\n");
+            vp_prov.destroy_session(vp_session);
+            plugin.destroy(plugin.instance);
+            return 28;
+        }
+        vp_file.generation = 3;
+        if (vp_prov.load_file(vp_session, &vp_file) != PULSE_OK ||
+            !wait_until([&] { return sink.state == PULSE_VIEWPORT_READY && sink.footer_status.find("STL") != std::string::npos; }, 10000)) {
+            std::fprintf(stderr, "[FAIL] Viewport did not load the next file after cancellation\n");
+            vp_prov.destroy_session(vp_session);
+            plugin.destroy(plugin.instance);
+            return 28;
+        }
+        std::printf("[PASS] Cancellation suppresses old status and footer and the session loads the next file\n");
 
         vp_prov.destroy_session(vp_session);
         mock_host.PumpDispatch();

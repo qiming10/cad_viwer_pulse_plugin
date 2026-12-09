@@ -208,32 +208,40 @@ bool TryLoadBinaryStl(const std::vector<uint8_t>& bytes, CadMesh& out_mesh) {
 }
 
 bool TryLoadAsciiStl(const std::vector<uint8_t>& bytes, CadMesh& out_mesh) {
-    const std::string_view text(reinterpret_cast<const char*>(bytes.data()), bytes.size());
-    std::istringstream stream{std::string(text)};
-    std::string line;
+    std::string_view text(reinterpret_cast<const char*>(bytes.data()), bytes.size());
     std::array<Vec3, 3> tri{};
     size_t vcount = 0;
+    bool in_facet = false;
     std::vector<RawTri> tris;
 
-    while (std::getline(stream, line)) {
+    while (!text.empty()) {
+        const auto end = text.find('\n');
+        auto line = text.substr(0, end);
+        text.remove_prefix(end == std::string_view::npos ? text.size() : end + 1);
         const auto first = line.find_first_not_of(" \t\r\n");
-        if (first == std::string::npos) continue;
-        const std::string_view trimmed(line.data() + first, line.size() - first);
-        if (trimmed.starts_with("vertex")) {
-            std::istringstream vstream{std::string(trimmed.substr(6))};
-            Vec3 p{};
-            if (vstream >> p.x >> p.y >> p.z) {
-                if (vcount < 3u) tri[vcount++] = p;
-                if (vcount == 3u) {
-                    if (tris.size() >= kMaxStlTriangles) break;
-                    tris.push_back({tri[0], tri[1], tri[2], ComputeNormal(tri[0], tri[1], tri[2])});
-                    vcount = 0;
-                }
-            }
-        } else if (trimmed.starts_with("endloop") || trimmed.starts_with("endfacet")) {
+        if (first == std::string_view::npos) continue;
+        line.remove_prefix(first);
+        const auto keyword = line.substr(0, line.find_first_of(" \t\r"));
+        if (keyword == "facet") {
+            if (in_facet || tris.size() >= kMaxStlTriangles) return false;
+            in_facet = true;
             vcount = 0;
+        } else if (keyword == "vertex") {
+            if (!in_facet || vcount == tri.size()) return false;
+            std::istringstream vstream{std::string(line.substr(keyword.size()))};
+            Vec3 p{};
+            if (!(vstream >> p.x >> p.y >> p.z) ||
+                !std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) return false;
+            tri[vcount++] = p;
+        } else if (keyword == "endfacet") {
+            if (!in_facet || vcount != tri.size()) return false;
+            tris.push_back({tri[0], tri[1], tri[2], ComputeNormal(tri[0], tri[1], tri[2])});
+            in_facet = false;
+        } else if (keyword == "endsolid" && in_facet) {
+            return false;
         }
     }
+    if (in_facet) return false;
     BuildPartsFromTriangles(tris, out_mesh);
     return !out_mesh.Empty();
 }

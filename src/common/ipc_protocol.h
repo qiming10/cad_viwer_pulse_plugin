@@ -75,7 +75,7 @@ inline bool ValidatePremultipliedBgra(const uint8_t* pixels, uint32_t width, uin
 // ---------------------------------------------------------------------------
 // DirectComposition Interactive Viewport Pipe Protocol (--viewport mode)
 // ---------------------------------------------------------------------------
-inline constexpr uint32_t kVpPipeMagic = 0x50565031u; // "PVP1"
+inline constexpr uint32_t kVpPipeMagic = 0x50565032u; // "PVP2"
 inline constexpr uint32_t kVpMaxPayloadBytes = 256u * 1024u;
 
 enum class VpMsgKind : uint32_t {
@@ -153,6 +153,8 @@ struct VpStatusHeader {
     uint64_t generation;
     uint32_t state;
     uint32_t message_bytes;
+    uint32_t for_load;
+    uint32_t reserved;
 };
 
 struct VpCursorPayload {
@@ -161,8 +163,15 @@ struct VpCursorPayload {
 };
 
 struct VpFooterHeader {
+    uint64_t generation;
     uint32_t status_bytes;
     uint32_t hint_bytes;
+};
+
+struct VpEscapeStatePayload {
+    uint64_t generation;
+    uint32_t value;
+    uint32_t reserved;
 };
 #pragma pack(pop)
 

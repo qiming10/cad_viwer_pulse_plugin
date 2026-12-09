@@ -1,5 +1,6 @@
 #define NOMINMAX
 #include "worker/renderer/d3d11_renderer.h"
+#include "worker/renderer/assembly_visibility.h"
 #include <pulse/preview_viewport.h>
 
 #include <windows.h>
@@ -23,9 +24,12 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstring>
+#include <cwchar>
 #include <deque>
 #include <mutex>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -58,6 +62,8 @@ enum ControlId : int {
     kLabelExplode = 110,
     kTreeView = 111,
     kTreeHeader = 112,
+    kBtnVisibility = 113,
+    kBtnProjection = 114,
 };
 
 // Modern Fluent palette
@@ -170,12 +176,12 @@ float4 PSMain(VSOut i, bool isFrontFace : SV_IsFrontFace) : SV_TARGET {
 
     float3 ambient = lerp(float3(0.25, 0.28, 0.32), float3(0.44, 0.48, 0.54), hemi);
     float3 diffuse = float3(0.76, 0.77, 0.79) * ndlKey + float3(0.30, 0.34, 0.40) * ndlFill;
-    float3 base = i.color.rgb;
+    float3 base = isFrontFace ? i.color.rgb : float3(0.85, 0.24, 0.29);
 
     if (highlightParams.x > 0.5) {
         // Warm CAD selection highlight (amber-orange)
         float3 selTint = float3(1.0, 0.60, 0.18);
-        base = lerp(base, selTint, 0.68);
+        base = isFrontFace ? lerp(base, selTint, 0.68) : base * 1.15;
         rim *= 2.4;
         spec *= 1.35;
     } else if (highlightParams.x < -0.1) {
@@ -184,8 +190,13 @@ float4 PSMain(VSOut i, bool isFrontFace : SV_IsFrontFace) : SV_TARGET {
         base = lerp(base, float3(gray, gray, gray), 0.32) * 0.88;
     }
 
-    float3 lit = base * (ambient + diffuse) + float3(spec + rim, spec + rim * 0.95, spec + rim * 0.85);
-    return float4(saturate(lit), 1.0);
+    float3 lit = saturate(base * (ambient + diffuse) + float3(spec + rim, spec + rim * 0.95, spec + rim * 0.85));
+    if (!isFrontFace) {
+        // The hatch still separates the sides when the model's own color is red.
+        float stripe = abs(frac((i.pos.x + i.pos.y) / 12.0) - 0.5);
+        lit *= lerp(0.68, 1.0, smoothstep(0.035, 0.15, stripe));
+    }
+    return float4(lit, 1.0);
 }
 
 float4 PSPick(VSOut i) : SV_TARGET {
@@ -324,6 +335,20 @@ struct OrbitCamera {
         distance = (std::max)(r / 0.30f, 1e-3f);
     }
 
+    void Pan(float dx, float dy, uint32_t viewport_height) noexcept {
+        using namespace DirectX;
+        const float cp = std::cos(pitch);
+        const XMVECTOR view_dir = XMVectorSet(cp * std::cos(yaw), cp * std::sin(yaw), std::sin(pitch), 0.0f);
+        const XMVECTOR up = XMVectorSet(0.0f, 0.0f, 1.0f, 0.0f);
+        const XMVECTOR right_dir = XMVector3Normalize(XMVector3Cross(up, view_dir));
+        const XMVECTOR cam_up = XMVector3Cross(view_dir, right_dir);
+        const float world_h = 2.0f * distance * std::tan(XMConvertToRadians(38.0f) * 0.5f);
+        const float scale = world_h / (std::max)(1.0f, static_cast<float>(viewport_height));
+        XMVECTOR tgt = XMVectorAdd(XMLoadFloat3(&target), XMVectorScale(right_dir, -dx * scale));
+        tgt = XMVectorAdd(tgt, XMVectorScale(cam_up, dy * scale));
+        XMStoreFloat3(&target, tgt);
+    }
+
     CameraFrame BuildFrame(float aspect, float model_radius, float explode_factor, bool ortho = false) const noexcept {
         using namespace DirectX;
         const float cp = std::cos(pitch);
@@ -366,6 +391,19 @@ struct OrbitCamera {
         XMStoreFloat4(&frame.light_key_dir, key_dir);
         XMStoreFloat4(&frame.light_fill_dir, fill_dir);
         return frame;
+    }
+};
+
+struct CameraDrag {
+    uint32_t button = 0;
+    bool pan = false;
+
+    bool Begin(uint32_t pressed, uint32_t left_button, bool shift) noexcept {
+        // A pan button can take over a left drag and owns it until release.
+        if (button != 0 && (pressed == left_button || button != left_button)) return false;
+        button = pressed;
+        pan = pressed != left_button || shift;
+        return true;
     }
 };
 
@@ -522,6 +560,7 @@ bool InitPipelineStates(D3DResources& r, std::string& error) {
     D3D11_RASTERIZER_DESC rs_desc{};
     rs_desc.FillMode = D3D11_FILL_SOLID;
     rs_desc.CullMode = D3D11_CULL_NONE;
+    rs_desc.FrontCounterClockwise = TRUE;
     rs_desc.DepthClipEnable = TRUE;
     rs_desc.MultisampleEnable = TRUE;
     rs_desc.AntialiasedLineEnable = TRUE;
@@ -688,7 +727,8 @@ void DrawFrame(
     const std::vector<uint8_t>* selected_parts,
     bool dark_theme = false,
     bool ortho = false,
-    uint32_t viewport_x = 0) {
+    uint32_t viewport_x = 0,
+    std::span<const uint8_t> hidden_parts = {}) {
     using namespace DirectX;
     const float clear_color[4] = {
         dark_theme ? 0.11f : 0.88f,
@@ -748,12 +788,16 @@ void DrawFrame(
 
     bool any_selected = false;
     if (selected_parts && selected_parts->size() == r.parts.size()) {
-        for (uint8_t flag : *selected_parts) {
-            if (flag) { any_selected = true; break; }
+        for (size_t i = 0; i < selected_parts->size(); ++i) {
+            if ((*selected_parts)[i] && (hidden_parts.empty() || !hidden_parts[i])) {
+                any_selected = true;
+                break;
+            }
         }
     }
 
     const bool exploded = clamped_explode > 1e-4f && r.parts.size() > 1u;
+    const bool per_part = exploded || any_selected || !hidden_parts.empty();
     const float explode_scale = clamped_explode * model_radius * 1.15f;
 
     // 2. Shaded CAD geometry
@@ -768,13 +812,13 @@ void DrawFrame(
     r.ctx->VSSetShader(r.mesh_vs.Get(), nullptr, 0);
     r.ctx->PSSetShader(r.mesh_ps.Get(), nullptr, 0);
 
-    if (!exploded && !any_selected) {
+    if (!per_part) {
         UploadPartConstants(r, frame, XMMatrixIdentity(), 0.0f, {0, 0, 0, 0});
         r.ctx->DrawIndexed(r.total_indices, 0, 0);
     } else {
         for (size_t i = 0; i < r.parts.size(); ++i) {
             const auto& part = r.parts[i];
-            if (part.index_count == 0) continue;
+            if (part.index_count == 0 || (!hidden_parts.empty() && hidden_parts[i])) continue;
             const bool is_sel = any_selected && (*selected_parts)[i] != 0;
             const float hl = is_sel ? 1.0f : (any_selected ? -0.3f : 0.0f);
             UploadPartConstants(r, frame, ComputePartWorld(part, exploded, explode_scale), hl, {0, 0, 0, 0});
@@ -796,13 +840,13 @@ void DrawFrame(
         r.ctx->VSSetShader(r.edge_vs.Get(), nullptr, 0);
         r.ctx->PSSetShader(r.edge_ps.Get(), nullptr, 0);
 
-        if (!exploded && !any_selected) {
+        if (!per_part) {
             UploadPartConstants(r, frame, XMMatrixIdentity(), 0.0f, {0.14f, 0.18f, 0.24f, 0.74f});
             r.ctx->Draw(r.total_edge_vertices, 0);
         } else {
             for (size_t i = 0; i < r.parts.size(); ++i) {
                 const auto& part = r.parts[i];
-                if (part.edge_count < 2u) continue;
+                if (part.edge_count < 2u || (!hidden_parts.empty() && hidden_parts[i])) continue;
                 const bool is_sel = any_selected && (*selected_parts)[i] != 0;
                 const XMFLOAT4 edge_col = is_sel
                     ? XMFLOAT4{0.92f, 0.34f, 0.04f, 0.98f}
@@ -1215,6 +1259,7 @@ struct ViewerState {
     HWND viewport_hwnd = nullptr;
     HWND tree_header_hwnd = nullptr;
     HWND tree_hwnd = nullptr;
+    HWND visibility_hwnd = nullptr;
     HWND slider_hwnd = nullptr;
     HWND label_hwnd = nullptr;
     HFONT ui_font = nullptr;
@@ -1235,6 +1280,7 @@ struct ViewerState {
 
     bool wireframe = false;
     bool show_edges = true;
+    bool ortho_mode = true;
     float explode_factor = 0.0f;
     float explode_target = 0.0f;
     bool animating_explode = false;
@@ -1249,12 +1295,11 @@ struct ViewerState {
 
     int hovered_btn_id = 0;
     std::vector<uint8_t> selected_parts;
+    AssemblyVisibility visibility;
     std::vector<HTREEITEM> node_to_item;
     bool updating_tree_from_3d = false;
 
-    bool dragging_orbit = false;
-    bool dragging_pan = false;
-    POINT down_mouse{0, 0};
+    CameraDrag drag;
     POINT last_mouse{0, 0};
     int total_drag_px = 0;
 
@@ -1273,6 +1318,13 @@ struct ViewerState {
         animating_camera = true;
         if (main_hwnd) {
             SetTimer(main_hwnd, kCamTimerId, 16, nullptr);
+        }
+    }
+
+    void StopCameraAnimation() noexcept {
+        if (animating_camera) {
+            animating_camera = false;
+            KillTimer(main_hwnd, kCamTimerId);
         }
     }
 
@@ -1304,13 +1356,14 @@ struct ViewerState {
             case kBtnTree:    return show_tree;
             case kBtnWire:    return wireframe;
             case kBtnEdges:   return show_edges;
+            case kBtnProjection: return ortho_mode;
             case kBtnExplode: return explode_factor > 0.02f || (animating_explode && explode_target > 0.02f);
             default:          return false;
         }
     }
 
     void InvalidateToolbarButtons() {
-        for (int id : {kBtnTree, kBtnReset, kBtnIso, kBtnFront, kBtnTop, kBtnRight, kBtnWire, kBtnEdges, kBtnExplode}) {
+        for (int id : {kBtnTree, kBtnProjection, kBtnReset, kBtnIso, kBtnFront, kBtnTop, kBtnRight, kBtnWire, kBtnEdges, kBtnExplode}) {
             if (HWND b = GetDlgItem(main_hwnd, id)) {
                 InvalidateRect(b, nullptr, FALSE);
             }
@@ -1371,6 +1424,7 @@ struct ViewerState {
                 }
             }
         }
+        UpdateVisibilityButton();
         RenderNow();
     }
 
@@ -1392,6 +1446,51 @@ struct ViewerState {
             }
             updating_tree_from_3d = false;
         }
+        UpdateVisibilityButton();
+        RenderNow();
+    }
+
+    void UpdateVisibilityButton() {
+        if (!visibility_hwnd) return;
+        const auto state = visibility.SelectionState(selected_parts);
+        SetWindowTextW(visibility_hwnd, state == VisibilityState::Hidden ? L"显示" : L"隐藏");
+        EnableWindow(visibility_hwnd, state != VisibilityState::None);
+    }
+
+    std::wstring TreeLabel(size_t index) const {
+        std::wstring label = Utf8ToWideStr(d3d.tree_nodes[index].name);
+        if (label.empty()) label = L"Node " + std::to_wstring(index + 1);
+        if (const auto* status = VisibilityStatus(visibility.NodeState(index))) {
+            label += L"（";
+            label += status;
+            label += L"）";
+        }
+        return label;
+    }
+
+    void ToggleSelectionVisibility() {
+        if (!visibility.Toggle(selected_parts, d3d.parts, d3d.tree_nodes)) return;
+        RefreshVisibility();
+    }
+
+    void HideParts(bool all) {
+        if (all ? visibility.ToggleAll(d3d.parts, d3d.tree_nodes)
+                : visibility.HideSelection(selected_parts, d3d.parts, d3d.tree_nodes)) {
+            RefreshVisibility();
+        }
+    }
+
+    void RefreshVisibility() {
+        for (size_t i = 0; i < node_to_item.size(); ++i) {
+            if (!node_to_item[i]) continue;
+            auto label = TreeLabel(i);
+            TVITEMW item{};
+            item.mask = TVIF_TEXT;
+            item.hItem = node_to_item[i];
+            item.pszText = label.data();
+            TreeView_SetItem(tree_hwnd, &item);
+        }
+        UpdateVisibilityButton();
         RenderNow();
     }
 
@@ -1416,7 +1515,7 @@ struct ViewerState {
         d3d.ctx->RSSetState(d3d.rs_solid.Get());
 
         const float clamped_explode = (std::clamp)(explode_factor, 0.0f, 1.0f);
-        const CameraFrame frame = camera.BuildFrame(static_cast<float>(vp_width) / static_cast<float>(vp_height), model_radius, clamped_explode);
+        const CameraFrame frame = camera.BuildFrame(static_cast<float>(vp_width) / static_cast<float>(vp_height), model_radius, clamped_explode, ortho_mode);
         const bool exploded = clamped_explode > 1e-4f && d3d.parts.size() > 1u;
         const float explode_scale = clamped_explode * model_radius * 1.15f;
 
@@ -1435,7 +1534,7 @@ struct ViewerState {
 
         for (size_t i = 0; i < d3d.parts.size(); ++i) {
             const auto& part = d3d.parts[i];
-            if (part.index_count == 0) continue;
+            if (part.index_count == 0 || visibility.PartHidden(i)) continue;
             const uint32_t id = static_cast<uint32_t>(i + 1u);
             const XMFLOAT4 id_col{
                 static_cast<float>(id & 0xFFu) / 255.0f,
@@ -1540,7 +1639,8 @@ struct ViewerState {
     void RenderNow() {
         if (!msaa_rt || !msaa_rtv || !msaa_dsv || !swap_chain) return;
         DrawFrame(d3d, msaa_rtv.Get(), msaa_dsv.Get(), vp_width, vp_height,
-            camera, model_radius, wireframe, show_edges, explode_factor, &selected_parts);
+            camera, model_radius, wireframe, show_edges, explode_factor, &selected_parts,
+            false, ortho_mode, 0, visibility.HiddenParts());
 
         int cx = 0, cy = 0, csize = 0;
         GetNavCubeRect(cx, cy, csize);
@@ -1564,11 +1664,19 @@ struct ViewerState {
         const int content_h = (std::max)(1, client_h - content_y);
         const int left_w = show_tree ? (std::min)(sidebar_w, (std::max)(160, client_w / 3)) : 0;
         const int hdr_h = Dip(32);
+        const int visibility_w = Dip(54);
 
         if (tree_header_hwnd) {
             ShowWindow(tree_header_hwnd, show_tree ? SW_SHOW : SW_HIDE);
             if (show_tree) {
-                MoveWindow(tree_header_hwnd, 0, content_y, left_w - 1, hdr_h, TRUE);
+                MoveWindow(tree_header_hwnd, 0, content_y, left_w - visibility_w - Dip(12), hdr_h, TRUE);
+            }
+        }
+        if (visibility_hwnd) {
+            ShowWindow(visibility_hwnd, show_tree ? SW_SHOW : SW_HIDE);
+            if (show_tree) {
+                MoveWindow(visibility_hwnd, left_w - visibility_w - Dip(8), content_y + Dip(3),
+                    visibility_w, hdr_h - Dip(6), TRUE);
             }
         }
         if (tree_hwnd) {
@@ -1597,8 +1705,7 @@ struct ViewerState {
                 node_to_item[node.parent_index] != nullptr) {
                 parent = node_to_item[node.parent_index];
             }
-            std::wstring label = Utf8ToWideStr(node.name);
-            if (label.empty()) label = L"Node " + std::to_wstring(i + 1);
+            std::wstring label = TreeLabel(i);
 
             TVINSERTSTRUCTW tvi{};
             tvi.hParent = parent;
@@ -1615,6 +1722,15 @@ struct ViewerState {
                 TreeView_Expand(tree_hwnd, node_to_item[i], TVE_EXPAND);
             }
         }
+    }
+
+    void ToggleTree() {
+        show_tree = !show_tree;
+        RECT rc{};
+        GetClientRect(main_hwnd, &rc);
+        LayoutChildren(rc.right - rc.left, rc.bottom - rc.top);
+        InvalidateToolbarButtons();
+        InvalidateRect(main_hwnd, nullptr, TRUE);
     }
 
     void HandleKey(WPARAM wp) {
@@ -1672,13 +1788,6 @@ struct ViewerState {
             show_edges = !show_edges;
             InvalidateToolbarButtons();
             RenderNow();
-        } else if (wp == 'T') {
-            show_tree = !show_tree;
-            RECT rc{};
-            GetClientRect(main_hwnd, &rc);
-            LayoutChildren(rc.right - rc.left, rc.bottom - rc.top);
-            InvalidateToolbarButtons();
-            InvalidateRect(main_hwnd, nullptr, TRUE);
         } else if (wp == 'B' || wp == VK_SPACE) {
             ToggleExplodeAnimated();
         } else if (wp == VK_OEM_PLUS || wp == VK_ADD) {
@@ -1776,27 +1885,36 @@ LRESULT CALLBACK ViewportWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_LBUTTONDBLCLK:
-            state->camera.FitBounds(state->bounds, state->explode_factor);
-            state->RenderNow();
-            return 0;
-        case WM_LBUTTONDOWN:
-            SetFocus(hwnd);
-            SetCapture(hwnd);
-            state->down_mouse = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
-            state->last_mouse = state->down_mouse;
-            state->total_drag_px = 0;
-            if (GetKeyState(VK_SHIFT) & 0x8000) {
-                state->dragging_pan = true;
-            } else {
-                state->dragging_orbit = true;
+            if ((wp & (MK_RBUTTON | MK_MBUTTON)) == 0) {
+                state->StopCameraAnimation();
+                state->camera.FitBounds(state->bounds, state->explode_factor);
+                state->RenderNow();
             }
             return 0;
-        case WM_LBUTTONUP: {
-            const bool was_click = state->dragging_orbit && state->total_drag_px <= 4;
+        case WM_LBUTTONDOWN:
+        case WM_RBUTTONDOWN:
+        case WM_MBUTTONDOWN: {
+            const uint32_t button = msg == WM_LBUTTONDOWN ? MK_LBUTTON :
+                msg == WM_RBUTTONDOWN ? MK_RBUTTON : MK_MBUTTON;
+            if (state->drag.Begin(button, MK_LBUTTON, (wp & MK_SHIFT) != 0)) {
+                SetFocus(hwnd);
+                if (GetCapture() != hwnd) SetCapture(hwnd);
+                state->last_mouse = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+                state->total_drag_px = 0;
+                if (state->drag.pan) state->StopCameraAnimation();
+            }
+            return 0;
+        }
+        case WM_LBUTTONUP:
+        case WM_RBUTTONUP:
+        case WM_MBUTTONUP: {
+            const uint32_t button = msg == WM_LBUTTONUP ? MK_LBUTTON :
+                msg == WM_RBUTTONUP ? MK_RBUTTON : MK_MBUTTON;
+            if (state->drag.button != button) return 0;
+            const bool was_click = !state->drag.pan && state->total_drag_px <= 4;
             const POINT up_pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
-            state->dragging_orbit = false;
-            state->dragging_pan = false;
-            ReleaseCapture();
+            state->drag = {};
+            if (GetCapture() == hwnd) ReleaseCapture();
             if (was_click) {
                 int cx = 0, cy = 0, csize = 0;
                 state->GetNavCubeRect(cx, cy, csize);
@@ -1810,17 +1928,12 @@ LRESULT CALLBACK ViewportWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
         }
-        case WM_RBUTTONDOWN:
-        case WM_MBUTTONDOWN:
-            SetFocus(hwnd);
-            SetCapture(hwnd);
-            state->dragging_pan = true;
-            state->last_mouse = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+        case WM_CAPTURECHANGED:
+            state->drag = {};
             return 0;
-        case WM_RBUTTONUP:
-        case WM_MBUTTONUP:
-            state->dragging_pan = false;
-            if (!state->dragging_orbit) ReleaseCapture();
+        case WM_CANCELMODE:
+            state->drag = {};
+            if (GetCapture() == hwnd) ReleaseCapture();
             return 0;
         case WM_MOUSEMOVE: {
             const POINT cur{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
@@ -1830,30 +1943,17 @@ LRESULT CALLBACK ViewportWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             const float dx = static_cast<float>(idx);
             const float dy = static_cast<float>(idy);
             state->last_mouse = cur;
-            if (state->dragging_orbit) {
-                if (state->animating_camera) {
-                    state->animating_camera = false;
-                    KillTimer(state->main_hwnd, kCamTimerId);
-                }
+            if (state->drag.button != 0 && (wp & state->drag.button) == 0) {
+                state->drag = {};
+                if (GetCapture() == hwnd) ReleaseCapture();
+            }
+            if (state->drag.button != 0 && state->drag.pan) {
+                state->camera.Pan(dx, dy, state->vp_height);
+                state->RenderNow();
+            } else if (state->drag.button != 0) {
+                state->StopCameraAnimation();
                 state->camera.yaw -= dx * 0.008f;
                 state->camera.pitch = (std::clamp)(state->camera.pitch + dy * 0.008f, -1.54f, 1.54f);
-                state->RenderNow();
-            } else if (state->dragging_pan) {
-                using namespace DirectX;
-                const float cp = std::cos(state->camera.pitch);
-                const float sp = std::sin(state->camera.pitch);
-                const float cy = std::cos(state->camera.yaw);
-                const float sy = std::sin(state->camera.yaw);
-                const XMVECTOR view_dir = XMVector3Normalize(XMVectorSet(cp * cy, cp * sy, sp, 0.0f));
-                const XMVECTOR up = XMVectorSet(0.0f, 0.0f, 1.0f, 0.0f);
-                const XMVECTOR right_dir = XMVector3Normalize(XMVector3Cross(up, view_dir));
-                const XMVECTOR cam_up = XMVector3Normalize(XMVector3Cross(view_dir, right_dir));
-                const float world_h = 2.0f * state->camera.distance * std::tan(XMConvertToRadians(38.0f) * 0.5f);
-                const float scale = world_h / (std::max)(1.0f, static_cast<float>(state->vp_height));
-                XMVECTOR tgt = XMLoadFloat3(&state->camera.target);
-                tgt = XMVectorAdd(tgt, XMVectorScale(right_dir, -dx * scale));
-                tgt = XMVectorAdd(tgt, XMVectorScale(cam_up, dy * scale));
-                XMStoreFloat3(&state->camera.target, tgt);
                 state->RenderNow();
             } else {
                 int cx = 0, cy = 0, csize = 0;
@@ -2020,7 +2120,17 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_COMMAND: {
             const int id = LOWORD(wp);
             switch (id) {
-                case kBtnTree:    state->HandleKey('T'); break;
+                case kBtnTree:    state->ToggleTree(); break;
+                case kBtnProjection:
+                    state->ortho_mode = !state->ortho_mode;
+                    SetWindowTextW(GetDlgItem(hwnd, kBtnProjection), state->ortho_mode ? L"正交投影" : L"透视投影");
+                    state->InvalidateToolbarButtons();
+                    state->RenderNow();
+                    break;
+                case kBtnVisibility:
+                    state->ToggleSelectionVisibility();
+                    SetFocus(state->tree_hwnd);
+                    return 0;
                 case kBtnReset:
                     state->SelectPartFrom3D(-1);
                     state->SetExplodeImmediate(0.0f);
@@ -2154,7 +2264,8 @@ bool RenderOffscreenBgra(
 
     OrbitCamera camera;
     camera.FitBounds(mesh.bounds, explode_factor);
-    DrawFrame(r, rtv.Get(), dsv.Get(), width, height, camera, mesh.bounds.Radius(), false, true, explode_factor, nullptr);
+    DrawFrame(r, rtv.Get(), dsv.Get(), width, height, camera, mesh.bounds.Radius(), false, true, explode_factor, nullptr,
+        false, true);
 
     ComPtr<ID3D11Texture2D> resolved_tex = rt_tex;
     if (sample_count > 1) {
@@ -2290,7 +2401,8 @@ bool RunInteractiveViewer(
     };
 
     int x = 12;
-    make_btn(L"装配树 (T)", kBtnTree, x, 86); x += 96;
+    make_btn(L"装配树 (Shift+T)", kBtnTree, x, 118); x += 124;
+    make_btn(L"正交投影", kBtnProjection, x, 78); x += 84;
     make_btn(L"复位 (R)", kBtnReset, x, 70); x += 76;
     make_btn(L"等轴测", kBtnIso, x, 60); x += 66;
     make_btn(L"XZ (正)", kBtnFront, x, 64); x += 70;
@@ -2314,11 +2426,16 @@ bool RunInteractiveViewer(
     SendMessageW(state.label_hwnd, WM_SETFONT, reinterpret_cast<WPARAM>(state.ui_font), TRUE);
 
     // Left Assembly Tree panel
-    state.tree_header_hwnd = CreateWindowExW(0, L"STATIC", L"   装配体结构树 (点击高亮)",
+    state.tree_header_hwnd = CreateWindowExW(0, L"STATIC", L"   装配树",
         WS_CHILD | WS_VISIBLE | SS_LEFT | SS_CENTERIMAGE,
         0, state.toolbar_h + 1, state.sidebar_w - 1, state.Dip(32),
         state.main_hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kTreeHeader)), hinst, nullptr);
     SendMessageW(state.tree_header_hwnd, WM_SETFONT, reinterpret_cast<WPARAM>(state.ui_font_bold), TRUE);
+
+    state.visibility_hwnd = CreateWindowExW(0, L"BUTTON", L"隐藏",
+        WS_CHILD | WS_VISIBLE | WS_DISABLED | BS_PUSHBUTTON, 0, 0, 0, 0, state.main_hwnd,
+        reinterpret_cast<HMENU>(static_cast<INT_PTR>(kBtnVisibility)), hinst, nullptr);
+    SendMessageW(state.visibility_hwnd, WM_SETFONT, reinterpret_cast<WPARAM>(state.ui_font), TRUE);
 
     state.tree_hwnd = CreateWindowExW(0, WC_TREEVIEWW, L"",
         WS_CHILD | WS_VISIBLE | TVS_HASLINES | TVS_HASBUTTONS | TVS_LINESATROOT | TVS_SHOWSELALWAYS | TVS_FULLROWSELECT,
@@ -2392,6 +2509,18 @@ bool RunInteractiveViewer(
 
     MSG msg{};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (msg.message == WM_KEYDOWN && GetKeyState(VK_CONTROL) >= 0 && GetKeyState(VK_MENU) >= 0) {
+            const bool shift = GetKeyState(VK_SHIFT) < 0;
+            const bool hide = msg.wParam == 'H';
+            const bool tree = msg.wParam == 'T' && shift;
+            if (hide || tree) {
+                if ((msg.lParam & (1LL << 30)) == 0) {
+                    if (hide) state.HideParts(shift);
+                    else state.ToggleTree();
+                }
+                continue;
+            }
+        }
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
@@ -2436,13 +2565,26 @@ std::string FormatGroupedCount(uint64_t value) {
     return s;
 }
 
+uint32_t ViewportTextBytes(std::string_view utf8) noexcept {
+    size_t bytes = (std::min)(utf8.size(), size_t{500});
+    while (bytes > 0 && bytes < utf8.size() && (static_cast<uint8_t>(utf8[bytes]) & 0xc0u) == 0x80u) --bytes;
+    return static_cast<uint32_t>(bytes);
+}
+
 struct IncomingMsg {
     VpMsgKind kind = VpMsgKind::Shutdown;
     std::vector<uint8_t> payload;
 };
 
+struct LoadJob {
+    uint64_t generation = 0;
+    uint64_t request_id = 0;
+    std::filesystem::path path;
+};
+
 struct LoadedMeshResult {
     uint64_t generation = 0;
+    uint64_t request_id = 0;
     WorkerStatus status = WorkerStatus::LoadFailed;
     CadMesh mesh;
     std::string error;
@@ -2491,7 +2633,8 @@ struct DCompViewportRunner {
     float model_radius = 1.0f;
     bool wireframe = false;
     bool show_edges = true;
-    bool ortho_mode = false;
+    bool ortho_mode = true;
+    bool hovered_projection = false;
     float explode_factor = 0.0f;
     float explode_target = 0.0f;
     bool animating_explode = false;
@@ -2506,6 +2649,7 @@ struct DCompViewportRunner {
 
     std::vector<uint8_t> selected_parts;
     int32_t selected_part_index = -1;
+    AssemblyVisibility visibility;
 
     // Assembly tree overlay state
     struct TreeRow {
@@ -2514,6 +2658,17 @@ struct DCompViewportRunner {
         bool has_children = false;
         bool collapsed = false;
     };
+
+    float TreeRowTextRight(uint32_t panel_w, VisibilityState state) const noexcept {
+        return static_cast<float>(panel_w) - static_cast<float>(Dip(12)) -
+            (VisibilityStatus(state) ? static_cast<float>(Dip(54)) : 0.0f);
+    }
+
+    float TreeRowArrowX(const TreeRow& row, float text_right) const noexcept {
+        const float indent = static_cast<float>(Dip(8)) +
+            static_cast<float>((std::min)(row.depth, 8)) * static_cast<float>(Dip(14));
+        return (std::min)(indent, text_right - static_cast<float>(Dip(42)));
+    }
     std::vector<CadTreeNode> ui_tree_nodes;
     std::vector<uint8_t> tree_collapsed;
     std::vector<TreeRow> visible_tree_rows;
@@ -2521,16 +2676,16 @@ struct DCompViewportRunner {
     int32_t selected_tree_node = -1;
     int hovered_tree_row = -1;
     bool hovered_tree_toggle = false;
+    bool hovered_tree_visibility = false;
     float tree_scroll_y = 0.0f;
 
-    bool dragging_orbit = false;
-    bool dragging_pan = false;
-    float down_x = 0.0f, down_y = 0.0f;
+    CameraDrag drag;
     float last_x = 0.0f, last_y = 0.0f;
     float total_drag_px = 0.0f;
 
     std::atomic<bool> stop_requested{false};
-    std::atomic<uint64_t> latest_generation{0};
+    std::optional<uint64_t> active_generation;
+    std::atomic<uint64_t> load_request_id{0};
 
     std::mutex queue_mutex;
     std::condition_variable queue_cv;
@@ -2539,15 +2694,37 @@ struct DCompViewportRunner {
 
     std::mutex load_mutex;
     std::condition_variable load_cv;
-    bool has_load_job = false;
-    uint64_t load_job_gen = 0;
-    std::filesystem::path load_job_path;
+    std::optional<LoadJob> load_job;
 
     ~DCompViewportRunner() {
         if (dcomp_surface && dcomp_surface != INVALID_HANDLE_VALUE) {
             CloseHandle(dcomp_surface);
             dcomp_surface = nullptr;
         }
+    }
+
+    void RequestStop() {
+        {
+            std::scoped_lock lock(load_mutex, queue_mutex);
+            stop_requested.store(true, std::memory_order_release);
+        }
+        load_cv.notify_all();
+        queue_cv.notify_all();
+    }
+
+    void ClearScene() {
+        has_mesh = false;
+        selected_parts.clear();
+        selected_part_index = -1;
+        selected_tree_node = -1;
+        visibility = {};
+        drag = {};
+        animating_camera = false;
+        animating_explode = false;
+        nav_hovered_face = -1;
+        last_esc_state_sent = false;
+        pending_axis_key = 0;
+        SendCursorIfChanged(PULSE_VIEWPORT_CURSOR_ARROW);
     }
 
     bool SendEvent(VpEvtKind kind, const void* payload, uint32_t bytes) {
@@ -2558,10 +2735,10 @@ struct DCompViewportRunner {
         return true;
     }
 
-    void SendStatus(uint64_t generation, uint32_t state, const std::string& message) {
-        const uint32_t msg_bytes = static_cast<uint32_t>((std::min)(message.size(), size_t{500}));
+    void SendStatus(std::optional<uint64_t> generation, uint32_t state, const std::string& message) {
+        const uint32_t msg_bytes = ViewportTextBytes(message);
         std::vector<uint8_t> buf(sizeof(VpStatusHeader) + msg_bytes);
-        VpStatusHeader hdr{generation, state, msg_bytes};
+        VpStatusHeader hdr{generation.value_or(0), state, msg_bytes, generation ? 1u : 0u, 0u};
         std::memcpy(buf.data(), &hdr, sizeof(hdr));
         if (msg_bytes > 0) std::memcpy(buf.data() + sizeof(hdr), message.data(), msg_bytes);
         SendEvent(VpEvtKind::Status, buf.data(), static_cast<uint32_t>(buf.size()));
@@ -2575,24 +2752,23 @@ struct DCompViewportRunner {
     }
 
     void SyncEscapeState() {
+        if (!active_generation) return;
         const bool has_esc = (selected_part_index >= 0) || (selected_tree_node >= 0) ||
             (explode_factor > 0.02f) || (animating_explode && explode_target > 0.02f);
         if (has_esc == last_esc_state_sent) return;
         last_esc_state_sent = has_esc;
-        VpBoolPayload p{has_esc ? 1u : 0u, 0u};
+        const VpEscapeStatePayload p{*active_generation, has_esc ? 1u : 0u, 0u};
         SendEvent(VpEvtKind::EscapeState, &p, sizeof(p));
     }
 
     void SendFooter() {
-        if (!has_mesh) return;
+        if (!has_mesh || !active_generation) return;
         std::string status = mesh_format.empty() ? "CAD" : mesh_format;
         status += " · " + FormatGroupedCount(mesh_triangles) + " 面";
         if (d3d.parts.size() > 1u) {
             status += " · " + std::to_string(d3d.parts.size()) + " 部件";
         }
-        if (ortho_mode) {
-            status += " · 正交";
-        }
+        status += ortho_mode ? " · 正交" : " · 透视";
         const int pct = static_cast<int>(std::lround(explode_factor * 100.0f));
         if (pct > 0) {
             status += " · 爆炸 " + std::to_string(pct) + "%";
@@ -2607,11 +2783,15 @@ struct DCompViewportRunner {
             const std::string& name = d3d.parts[selected_part_index].name;
             if (!name.empty()) status += " · 选中: " + name;
         }
-        const std::string hint = "左键旋转/点选 · 右键平移 · 滚轮缩放 · T 装配树 · P 正交 · B 爆炸 · W 线框 · 1-6 视图 · R 复位";
-        const uint32_t s_len = static_cast<uint32_t>((std::min)(status.size(), size_t{500}));
-        const uint32_t h_len = static_cast<uint32_t>((std::min)(hint.size(), size_t{500}));
+        const auto selection = visibility.SelectionState(selected_parts);
+        if (selection == VisibilityState::Hidden) status += " · 已隐藏";
+        if (selection == VisibilityState::Mixed) status += " · 部分隐藏";
+        if (visibility.AllHidden()) status += " · 全部隐藏";
+        const std::string hint = "左键旋转/点选 · 右键平移 · 滚轮缩放 · Shift+T 装配树 · H 隐藏选中 · Shift+H 隐藏/显示全部 · B 爆炸 · W 线框 · 1-6 视图 · R 复位";
+        const uint32_t s_len = ViewportTextBytes(status);
+        const uint32_t h_len = ViewportTextBytes(hint);
         std::vector<uint8_t> buf(sizeof(VpFooterHeader) + s_len + h_len);
-        VpFooterHeader hdr{s_len, h_len};
+        VpFooterHeader hdr{*active_generation, s_len, h_len};
         std::memcpy(buf.data(), &hdr, sizeof(hdr));
         if (s_len > 0) std::memcpy(buf.data() + sizeof(hdr), status.data(), s_len);
         if (h_len > 0) std::memcpy(buf.data() + sizeof(hdr) + s_len, hint.data(), h_len);
@@ -2622,11 +2802,14 @@ struct DCompViewportRunner {
         return (std::max)(1, static_cast<int>(std::lround(static_cast<float>(v) * dpi_scale)));
     }
 
+    bool TreeFits() const noexcept {
+        return vp_width >= static_cast<uint32_t>(Dip(140) + Dip(24));
+    }
+
     uint32_t TreePanelWidth() const noexcept {
-        if (!has_mesh || !show_tree || ui_tree_nodes.empty()) return 0u;
-        const int max_w = static_cast<int>(vp_width * 36u / 100u);
-        if (max_w < Dip(140)) return 0u;
-        return static_cast<uint32_t>((std::clamp)(Dip(236), Dip(160), max_w));
+        if (!has_mesh || !show_tree || ui_tree_nodes.empty() || !TreeFits()) return 0u;
+        const int preferred = (std::clamp)(static_cast<int>(vp_width * 36u / 100u), Dip(140), Dip(236));
+        return (std::min)(static_cast<uint32_t>(preferred), vp_width - static_cast<uint32_t>(Dip(24)));
     }
 
     D2D1_RECT_F TreePillRect() const noexcept {
@@ -2636,12 +2819,28 @@ struct DCompViewportRunner {
         return D2D1::RectF(pad, pad, pad + w, pad + h);
     }
 
+    D2D1_RECT_F ProjectionRect(uint32_t panel_w) const noexcept {
+        const int right = static_cast<int>(vp_width) - Dip(8);
+        const int bottom = static_cast<int>(vp_height) - Dip(8);
+        const int left = (std::max)(static_cast<int>(panel_w) + Dip(5), right - Dip(96));
+        const int top = bottom - Dip(30);
+        if (right - left < Dip(54) || top < Dip(4)) return {};
+        return D2D1::RectF(static_cast<float>(left), static_cast<float>(top),
+                          static_cast<float>(right), static_cast<float>(bottom));
+    }
+
     D2D1_RECT_F TreeCloseBtnRect(uint32_t panel_w) const noexcept {
         const float hdr_h = static_cast<float>(Dip(36));
         const float btn = static_cast<float>(Dip(24));
         const float right = static_cast<float>(panel_w) - static_cast<float>(Dip(8));
         const float top = (hdr_h - btn) * 0.5f;
         return D2D1::RectF(right - btn, top, right, top + btn);
+    }
+
+    D2D1_RECT_F TreeVisibilityButtonRect(uint32_t panel_w) const noexcept {
+        const auto close = TreeCloseBtnRect(panel_w);
+        const float right = close.left - static_cast<float>(Dip(4));
+        return D2D1::RectF(right - static_cast<float>(Dip(44)), close.top, right, close.bottom);
     }
 
     void RecreateTextFormats() {
@@ -2700,6 +2899,7 @@ struct DCompViewportRunner {
         selected_tree_node = -1;
         hovered_tree_row = -1;
         hovered_tree_toggle = false;
+        hovered_tree_visibility = false;
         tree_scroll_y = 0.0f;
         show_tree = (ui_tree_nodes.size() > 1u && vp_width >= static_cast<uint32_t>(Dip(520)));
         RebuildVisibleTreeRows();
@@ -2769,6 +2969,12 @@ struct DCompViewportRunner {
         SendFooter();
     }
 
+    bool ToggleSelectionVisibility() {
+        if (!visibility.Toggle(selected_parts, d3d.parts, ui_tree_nodes)) return false;
+        SendFooter();
+        return true;
+    }
+
     void RevealPartInTree(int32_t part_idx) {
         selected_tree_node = -1;
         if (part_idx < 0 || static_cast<size_t>(part_idx) >= d3d.parts.size()) return;
@@ -2796,8 +3002,8 @@ struct DCompViewportRunner {
         }
     }
 
-    void DrawTreeOverlay(ID3D11Texture2D* backbuffer) {
-        if (!has_mesh || ui_tree_nodes.empty() || !d2d_ctx || !backbuffer || !font_item || !font_title || !font_small) return;
+    void DrawViewportOverlay(ID3D11Texture2D* backbuffer) {
+        if (!has_mesh || !d2d_ctx || !backbuffer || !font_item || !font_title || !font_small) return;
         ComPtr<IDXGISurface> surface;
         if (FAILED(backbuffer->QueryInterface(IID_PPV_ARGS(&surface)))) return;
         const D2D1_BITMAP_PROPERTIES1 props = D2D1::BitmapProperties1(
@@ -2828,7 +3034,7 @@ struct DCompViewportRunner {
         d2d_ctx->CreateSolidColorBrush(accent, &br_accent);
 
         const uint32_t panel_w = TreePanelWidth();
-        if (panel_w == 0) {
+        if (panel_w == 0 && !ui_tree_nodes.empty() && TreeFits()) {
             // Collapsed floating pill button at top-left.
             const D2D1_RECT_F pill = TreePillRect();
             const float rad = static_cast<float>(Dip(7));
@@ -2839,10 +3045,9 @@ struct DCompViewportRunner {
             d2d_ctx->DrawRoundedRectangle(D2D1::RoundedRect(pill, rad, rad),
                 hovered_tree_toggle ? br_accent.Get() : br_border.Get(), 1.0f);
             font_small->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-            const std::wstring label = L"装配树 (T)";
-            d2d_ctx->DrawTextW(label.data(), static_cast<UINT32>(label.size()), font_small.Get(), pill, br_text.Get());
+            d2d_ctx->DrawTextW(L"装配树", 3, font_small.Get(), pill, br_text.Get());
             font_small->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-        } else {
+        } else if (panel_w != 0) {
             const float pw = static_cast<float>(panel_w);
             const float ph = static_cast<float>(vp_height);
             const float hdr_h = static_cast<float>(Dip(36));
@@ -2850,17 +3055,25 @@ struct DCompViewportRunner {
             d2d_ctx->DrawLine(D2D1::Point2F(pw - 0.5f, 0.0f), D2D1::Point2F(pw - 0.5f, ph), br_border.Get(), 1.0f);
             d2d_ctx->DrawLine(D2D1::Point2F(0.0f, hdr_h - 0.5f), D2D1::Point2F(pw, hdr_h - 0.5f), br_border.Get(), 1.0f);
 
-            const D2D1_RECT_F close_rc = TreeCloseBtnRect(panel_w);
-            const std::wstring title = L"装配结构 (" + std::to_wstring(d3d.parts.size()) + L")";
-            d2d_ctx->DrawTextW(title.data(), static_cast<UINT32>(title.size()), font_title.Get(),
-                D2D1::RectF(static_cast<float>(Dip(12)), 0.0f, close_rc.left - static_cast<float>(Dip(4)), hdr_h),
-                br_text.Get());
+            const auto close_rc = TreeCloseBtnRect(panel_w);
+            const auto visibility_rc = TreeVisibilityButtonRect(panel_w);
+            d2d_ctx->DrawTextW(L"装配树", 3, font_title.Get(),
+                D2D1::RectF(static_cast<float>(Dip(12)), 0.0f, visibility_rc.left - static_cast<float>(Dip(4)), hdr_h),
+                br_text.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
 
+            const float button_radius = static_cast<float>(Dip(5));
             if (hovered_tree_toggle) {
-                const float r = static_cast<float>(Dip(5));
-                d2d_ctx->FillRoundedRectangle(D2D1::RoundedRect(close_rc, r, r), br_hover.Get());
+                d2d_ctx->FillRoundedRectangle(D2D1::RoundedRect(close_rc, button_radius, button_radius), br_hover.Get());
             }
+            const auto selection = visibility.SelectionState(selected_parts);
+            const auto visibility_button = D2D1::RoundedRect(visibility_rc, button_radius, button_radius);
+            if (hovered_tree_visibility && selection != VisibilityState::None) {
+                d2d_ctx->FillRoundedRectangle(visibility_button, br_hover.Get());
+            }
+            d2d_ctx->DrawRoundedRectangle(visibility_button, br_border.Get());
             font_small->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            d2d_ctx->DrawTextW(selection == VisibilityState::Hidden ? L"显示" : L"隐藏", 2, font_small.Get(),
+                visibility_rc, selection == VisibilityState::None ? br_muted.Get() : br_text.Get());
             const wchar_t* close_glyph = L"✕";
             d2d_ctx->DrawTextW(close_glyph, 1, font_small.Get(), close_rc,
                 hovered_tree_toggle ? br_text.Get() : br_muted.Get());
@@ -2869,8 +3082,6 @@ struct DCompViewportRunner {
             const float list_top = hdr_h + static_cast<float>(Dip(4));
             const float list_bottom = ph - static_cast<float>(Dip(4));
             const float row_h = static_cast<float>(Dip(28));
-            const float indent_px = static_cast<float>(Dip(14));
-            const float left_pad = static_cast<float>(Dip(8));
             const float arrow_w = static_cast<float>(Dip(16));
 
             d2d_ctx->PushAxisAlignedClip(D2D1::RectF(0.0f, list_top, pw - 1.0f, list_bottom), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
@@ -2894,7 +3105,11 @@ struct DCompViewportRunner {
                     d2d_ctx->FillRoundedRectangle(D2D1::RoundedRect(row_rc, rr, rr), br_hover.Get());
                 }
 
-                const float x0 = left_pad + static_cast<float>((std::min)(row.depth, 8)) * indent_px;
+                const auto node_state = visibility.NodeState(static_cast<size_t>(row.node_index));
+                const auto* status = VisibilityStatus(node_state);
+                const float text_end = pw - static_cast<float>(Dip(12));
+                const float text_right = TreeRowTextRight(panel_w, node_state);
+                const float x0 = TreeRowArrowX(row, text_right);
                 if (row.has_children) {
                     font_small->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
                     const wchar_t* glyph = row.collapsed ? L"▸" : L"▾";
@@ -2911,9 +3126,15 @@ struct DCompViewportRunner {
 
                 const std::wstring name = Utf8ToWideStr(ui_tree_nodes[static_cast<size_t>(row.node_index)].name);
                 const D2D1_RECT_F text_rc = D2D1::RectF(x0 + arrow_w + static_cast<float>(Dip(2)), y,
-                    pw - static_cast<float>(Dip(12)), y + row_h);
+                    text_right, y + row_h);
                 d2d_ctx->DrawTextW(name.data(), static_cast<UINT32>(name.size()), font_item.Get(),
-                    text_rc, is_sel ? br_text.Get() : (row.has_children ? br_text.Get() : br_muted.Get()));
+                    text_rc, node_state != VisibilityState::Hidden && (is_sel || row.has_children) ? br_text.Get() : br_muted.Get());
+                if (status) {
+                    font_small->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+                    d2d_ctx->DrawTextW(status, static_cast<UINT32>(std::wcslen(status)), font_small.Get(),
+                        D2D1::RectF(text_right, y, text_end, y + row_h), br_muted.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                    font_small->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+                }
             }
             d2d_ctx->PopAxisAlignedClip();
 
@@ -2931,6 +3152,21 @@ struct DCompViewportRunner {
             }
         }
 
+        const auto projection = ProjectionRect(panel_w);
+        if (projection.right > projection.left) {
+            const float radius = static_cast<float>(Dip(7));
+            const float middle = (projection.left + projection.right) * 0.5f;
+            const auto pill = D2D1::RoundedRect(projection, radius, radius);
+            d2d_ctx->FillRoundedRectangle(pill, br_bg.Get());
+            d2d_ctx->DrawRoundedRectangle(pill, hovered_projection ? br_accent.Get() : br_border.Get());
+            const auto ortho = D2D1::RectF(projection.left + 1, projection.top + 1, middle, projection.bottom - 1);
+            const auto perspective = D2D1::RectF(middle, projection.top + 1, projection.right - 1, projection.bottom - 1);
+            d2d_ctx->FillRoundedRectangle(D2D1::RoundedRect(ortho_mode ? ortho : perspective, radius, radius), br_sel.Get());
+            font_small->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            d2d_ctx->DrawTextW(L"正交", 2, font_small.Get(), ortho, ortho_mode ? br_accent.Get() : br_text.Get());
+            d2d_ctx->DrawTextW(L"透视", 2, font_small.Get(), perspective, ortho_mode ? br_text.Get() : br_accent.Get());
+            font_small->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        }
         d2d_ctx->EndDraw();
         d2d_ctx->SetTarget(nullptr);
     }
@@ -3088,7 +3324,7 @@ struct DCompViewportRunner {
 
         for (size_t i = 0; i < d3d.parts.size(); ++i) {
             const auto& part = d3d.parts[i];
-            if (part.index_count == 0) continue;
+            if (part.index_count == 0 || visibility.PartHidden(i)) continue;
             const uint32_t id = static_cast<uint32_t>(i + 1u);
             const XMFLOAT4 id_col{
                 static_cast<float>(id & 0xFFu) / 255.0f,
@@ -3115,12 +3351,12 @@ struct DCompViewportRunner {
     }
 
     bool RenderFrame(bool vsync) {
-        if (!msaa_rt || !msaa_rtv || !msaa_dsv || !swap_chain) return true;
+        if (!msaa_rt || !msaa_rtv || !msaa_dsv || !swap_chain) return false;
         const uint32_t vp_left = TreePanelWidth();
         if (has_mesh) {
             DrawFrame(d3d, msaa_rtv.Get(), msaa_dsv.Get(), vp_width, vp_height,
                 camera, model_radius, wireframe, show_edges, explode_factor, &selected_parts,
-                dark_theme, ortho_mode, vp_left);
+                dark_theme, ortho_mode, vp_left, visibility.HiddenParts());
             int cx = 0, cy = 0, csize = 0;
             GetNavCubeRect(cx, cy, csize);
             if (cx >= static_cast<int>(vp_left) && cy >= 0) {
@@ -3137,46 +3373,64 @@ struct DCompViewportRunner {
         }
 
         ComPtr<ID3D11Texture2D> backbuffer;
-        if (SUCCEEDED(swap_chain->GetBuffer(0, IID_PPV_ARGS(&backbuffer)))) {
-            if (msaa_count > 1) {
-                d3d.ctx->ResolveSubresource(backbuffer.Get(), 0, msaa_rt.Get(), 0, DXGI_FORMAT_B8G8R8A8_UNORM);
-            } else {
-                d3d.ctx->CopyResource(backbuffer.Get(), msaa_rt.Get());
-            }
-            DrawTreeOverlay(backbuffer.Get());
+        if (FAILED(swap_chain->GetBuffer(0, IID_PPV_ARGS(&backbuffer)))) return false;
+        if (msaa_count > 1) {
+            d3d.ctx->ResolveSubresource(backbuffer.Get(), 0, msaa_rt.Get(), 0, DXGI_FORMAT_B8G8R8A8_UNORM);
+        } else {
+            d3d.ctx->CopyResource(backbuffer.Get(), msaa_rt.Get());
         }
-        const HRESULT hr = swap_chain->Present(vsync ? 1u : 0u, 0u);
-        return hr != DXGI_ERROR_DEVICE_REMOVED && hr != DXGI_ERROR_DEVICE_RESET;
+        DrawViewportOverlay(backbuffer.Get());
+        return SUCCEEDED(swap_chain->Present(vsync ? 1u : 0u, 0u));
     }
 
     static bool RectContains(const D2D1_RECT_F& r, float x, float y) noexcept {
         return x >= r.left && x < r.right && y >= r.top && y < r.bottom;
     }
 
+    static uint32_t PointerButtonModifier(uint32_t button) noexcept {
+        switch (button) {
+            case PULSE_VIEWPORT_BUTTON_LEFT: return PULSE_VIEWPORT_MOD_LBUTTON;
+            case PULSE_VIEWPORT_BUTTON_RIGHT: return PULSE_VIEWPORT_MOD_RBUTTON;
+            case PULSE_VIEWPORT_BUTTON_MIDDLE: return PULSE_VIEWPORT_MOD_MBUTTON;
+            default: return 0;
+        }
+    }
+
     bool HandlePointer(const VpPointerPayload& ev) {
         bool dirty = false;
         const uint32_t panel_w = TreePanelWidth();
         const bool in_tree_panel = (panel_w > 0u) && (ev.x >= 0.0f && ev.x < static_cast<float>(panel_w));
-        const bool in_collapsed_pill = (panel_w == 0u) && has_mesh && !ui_tree_nodes.empty() &&
+        const bool in_collapsed_pill = (panel_w == 0u) && TreeFits() && has_mesh && !ui_tree_nodes.empty() &&
             RectContains(TreePillRect(), ev.x, ev.y);
+        const auto projection = ProjectionRect(panel_w);
+        const bool in_projection = has_mesh && RectContains(projection, ev.x, ev.y);
 
         switch (ev.kind) {
             case PULSE_VIEWPORT_POINTER_DBLCLK:
-                if (in_tree_panel || in_collapsed_pill) break;
+                if (in_tree_panel || in_collapsed_pill || in_projection ||
+                    (ev.modifiers & (PULSE_VIEWPORT_MOD_RBUTTON | PULSE_VIEWPORT_MOD_MBUTTON)) != 0) break;
                 if (has_mesh && ev.button == PULSE_VIEWPORT_BUTTON_LEFT) {
                     animating_camera = false;
                     camera.FitBounds(bounds, explode_factor);
                     dirty = true;
                 }
                 break;
-            case PULSE_VIEWPORT_POINTER_DOWN:
-                down_x = last_x = ev.x;
-                down_y = last_y = ev.y;
-                total_drag_px = 0.0f;
-                if (ev.button == PULSE_VIEWPORT_BUTTON_LEFT) {
+            case PULSE_VIEWPORT_POINTER_DOWN: {
+                const uint32_t button = PointerButtonModifier(ev.button);
+                if (button == 0) break;
+                if (button == PULSE_VIEWPORT_MOD_LBUTTON) {
+                    if (drag.button != 0) break;
+                    if (in_projection) {
+                        const bool next_ortho = ev.x < (projection.left + projection.right) * 0.5f;
+                        if (ortho_mode == next_ortho) return false;
+                        ortho_mode = next_ortho;
+                        SendFooter();
+                        return true;
+                    }
                     if (in_collapsed_pill) {
                         show_tree = true;
                         hovered_tree_toggle = false;
+                        hovered_tree_visibility = false;
                         hovered_tree_row = -1;
                         return true;
                     }
@@ -3184,8 +3438,12 @@ struct DCompViewportRunner {
                         if (RectContains(TreeCloseBtnRect(panel_w), ev.x, ev.y)) {
                             show_tree = false;
                             hovered_tree_toggle = false;
+                            hovered_tree_visibility = false;
                             hovered_tree_row = -1;
                             return true;
+                        }
+                        if (RectContains(TreeVisibilityButtonRect(panel_w), ev.x, ev.y)) {
+                            return ToggleSelectionVisibility();
                         }
                         const float hdr_h = static_cast<float>(Dip(36));
                         const float list_top = hdr_h + static_cast<float>(Dip(4));
@@ -3194,10 +3452,9 @@ struct DCompViewportRunner {
                             const int idx = static_cast<int>(std::floor((ev.y - list_top + tree_scroll_y) / row_h));
                             if (idx >= 0 && static_cast<size_t>(idx) < visible_tree_rows.size()) {
                                 const auto& row = visible_tree_rows[static_cast<size_t>(idx)];
-                                const float arrow_left = static_cast<float>(Dip(8)) +
-                                    static_cast<float>((std::min)(row.depth, 8)) * static_cast<float>(Dip(14));
-                                const float arrow_right = arrow_left + static_cast<float>(Dip(18));
-                                if (row.has_children && ev.x >= arrow_left - 4.0f && ev.x <= arrow_right) {
+                                const auto node_state = visibility.NodeState(static_cast<size_t>(row.node_index));
+                                const float arrow_x = TreeRowArrowX(row, TreeRowTextRight(panel_w, node_state));
+                                if (row.has_children && ev.x >= arrow_x - 4.0f && ev.x <= arrow_x + static_cast<float>(Dip(18))) {
                                     tree_collapsed[static_cast<size_t>(row.node_index)] = row.collapsed ? 0u : 1u;
                                     RebuildVisibleTreeRows();
                                 } else {
@@ -3208,97 +3465,76 @@ struct DCompViewportRunner {
                         }
                         return false;
                     }
-                    dragging_pan = false;
-                    dragging_orbit = false;
-                    if ((ev.modifiers & PULSE_VIEWPORT_MOD_SHIFT) != 0) {
-                        dragging_pan = true;
+                } else if (in_tree_panel || in_collapsed_pill || in_projection) {
+                    break;
+                }
+                if (drag.Begin(button, PULSE_VIEWPORT_MOD_LBUTTON, (ev.modifiers & PULSE_VIEWPORT_MOD_SHIFT) != 0)) {
+                    last_x = ev.x;
+                    last_y = ev.y;
+                    total_drag_px = 0.0f;
+                    if (drag.pan) {
+                        animating_camera = false;
                         SendCursorIfChanged(PULSE_VIEWPORT_CURSOR_SIZEALL);
+                    }
+                }
+                break;
+            }
+            case PULSE_VIEWPORT_POINTER_UP: {
+                if (drag.button == 0 || drag.button != PointerButtonModifier(ev.button)) break;
+                const bool was_click = !drag.pan && total_drag_px <= 4.5f;
+                drag = {};
+                SendCursorIfChanged(nav_hovered_face >= 0 ? PULSE_VIEWPORT_CURSOR_HAND : PULSE_VIEWPORT_CURSOR_ARROW);
+                if (was_click && has_mesh && !in_tree_panel && !in_collapsed_pill && !in_projection) {
+                    int cx = 0, cy = 0, csize = 0;
+                    GetNavCubeRect(cx, cy, csize);
+                    const NavCubeHit nh = HitTestNavCube(
+                        static_cast<int>(std::lround(ev.x)), static_cast<int>(std::lround(ev.y)),
+                        cx, cy, csize, camera);
+                    if (nh.hit) {
+                        AnimateCameraTo(nh.target_yaw, nh.target_pitch);
                     } else {
-                        dragging_orbit = true;
-                    }
-                } else if (ev.button == PULSE_VIEWPORT_BUTTON_RIGHT || ev.button == PULSE_VIEWPORT_BUTTON_MIDDLE) {
-                    if (in_tree_panel || in_collapsed_pill) break;
-                    dragging_orbit = false;
-                    dragging_pan = true;
-                }
-                break;
-            case PULSE_VIEWPORT_POINTER_UP:
-                if (ev.button == PULSE_VIEWPORT_BUTTON_LEFT) {
-                    const bool was_click = dragging_orbit && total_drag_px <= 4.5f;
-                    dragging_orbit = false;
-                    dragging_pan = false;
-                    SendCursorIfChanged(nav_hovered_face >= 0 ? PULSE_VIEWPORT_CURSOR_HAND : PULSE_VIEWPORT_CURSOR_ARROW);
-                    if (was_click && has_mesh && !in_tree_panel && !in_collapsed_pill) {
-                        int cx = 0, cy = 0, csize = 0;
-                        GetNavCubeRect(cx, cy, csize);
-                        const NavCubeHit nh = HitTestNavCube(
-                            static_cast<int>(std::lround(ev.x)), static_cast<int>(std::lround(ev.y)),
-                            cx, cy, csize, camera);
-                        if (nh.hit) {
-                            AnimateCameraTo(nh.target_yaw, nh.target_pitch);
-                            dirty = true;
-                        } else {
-                            const int32_t picked = PickPartAtPixel(
-                                static_cast<int>(std::lround(ev.x)), static_cast<int>(std::lround(ev.y)));
-                            selected_parts.assign(d3d.parts.size(), 0);
-                            selected_part_index = picked;
-                            if (picked >= 0 && static_cast<size_t>(picked) < selected_parts.size()) {
-                                selected_parts[static_cast<size_t>(picked)] = 1;
-                            }
-                            RevealPartInTree(picked);
-                            SyncEscapeState();
-                            SendFooter();
-                            dirty = true;
+                        const int32_t picked = PickPartAtPixel(
+                            static_cast<int>(std::lround(ev.x)), static_cast<int>(std::lround(ev.y)));
+                        selected_parts.assign(d3d.parts.size(), 0);
+                        selected_part_index = picked;
+                        if (picked >= 0 && static_cast<size_t>(picked) < selected_parts.size()) {
+                            selected_parts[static_cast<size_t>(picked)] = 1;
                         }
+                        RevealPartInTree(picked);
+                        SyncEscapeState();
+                        SendFooter();
                     }
-                } else if (ev.button == PULSE_VIEWPORT_BUTTON_RIGHT || ev.button == PULSE_VIEWPORT_BUTTON_MIDDLE) {
-                    dragging_pan = false;
-                    SendCursorIfChanged(nav_hovered_face >= 0 ? PULSE_VIEWPORT_CURSOR_HAND : PULSE_VIEWPORT_CURSOR_ARROW);
+                    dirty = true;
                 }
                 break;
+            }
             case PULSE_VIEWPORT_POINTER_MOVE: {
                 const float dx = ev.x - last_x;
                 const float dy = ev.y - last_y;
                 total_drag_px += std::fabs(dx) + std::fabs(dy);
                 last_x = ev.x;
                 last_y = ev.y;
-                if (dragging_orbit && (ev.modifiers & PULSE_VIEWPORT_MOD_LBUTTON) == 0) {
-                    dragging_orbit = false;
-                }
-                if (dragging_pan && (ev.modifiers & (PULSE_VIEWPORT_MOD_LBUTTON | PULSE_VIEWPORT_MOD_RBUTTON | PULSE_VIEWPORT_MOD_MBUTTON)) == 0) {
-                    dragging_pan = false;
-                }
-                if (dragging_orbit && has_mesh) {
+                if ((ev.modifiers & drag.button) == 0) drag = {};
+                if (drag.button != 0 && has_mesh) {
                     animating_camera = false;
-                    camera.yaw -= dx * 0.008f;
-                    camera.pitch = (std::clamp)(camera.pitch + dy * 0.008f, -1.54f, 1.54f);
-                    dirty = true;
-                } else if (dragging_pan && has_mesh) {
-                    using namespace DirectX;
-                    if (total_drag_px > 4.0f) SendCursorIfChanged(PULSE_VIEWPORT_CURSOR_SIZEALL);
-                    const float cp = std::cos(camera.pitch);
-                    const float sp = std::sin(camera.pitch);
-                    const float cy = std::cos(camera.yaw);
-                    const float sy = std::sin(camera.yaw);
-                    const XMVECTOR view_dir = XMVector3Normalize(XMVectorSet(cp * cy, cp * sy, sp, 0.0f));
-                    const XMVECTOR up = XMVectorSet(0.0f, 0.0f, 1.0f, 0.0f);
-                    const XMVECTOR right_dir = XMVector3Normalize(XMVector3Cross(up, view_dir));
-                    const XMVECTOR cam_up = XMVector3Normalize(XMVector3Cross(view_dir, right_dir));
-                    const float world_h = 2.0f * camera.distance * std::tan(XMConvertToRadians(38.0f) * 0.5f);
-                    const float scale = world_h / (std::max)(1.0f, static_cast<float>(vp_height));
-                    XMVECTOR tgt = XMLoadFloat3(&camera.target);
-                    tgt = XMVectorAdd(tgt, XMVectorScale(right_dir, -dx * scale));
-                    tgt = XMVectorAdd(tgt, XMVectorScale(cam_up, dy * scale));
-                    XMStoreFloat3(&camera.target, tgt);
+                    if (drag.pan) {
+                        camera.Pan(dx, dy, vp_height);
+                    } else {
+                        camera.yaw -= dx * 0.008f;
+                        camera.pitch = (std::clamp)(camera.pitch + dy * 0.008f, -1.54f, 1.54f);
+                    }
                     dirty = true;
                 } else if (has_mesh) {
                     bool next_toggle_hover = false;
+                    bool next_visibility_hover = false;
                     int next_row_hover = -1;
                     if (in_collapsed_pill) {
                         next_toggle_hover = true;
                     } else if (in_tree_panel) {
                         if (RectContains(TreeCloseBtnRect(panel_w), ev.x, ev.y)) {
                             next_toggle_hover = true;
+                        } else if (RectContains(TreeVisibilityButtonRect(panel_w), ev.x, ev.y)) {
+                            next_visibility_hover = visibility.SelectionState(selected_parts) != VisibilityState::None;
                         } else {
                             const float list_top = static_cast<float>(Dip(36)) + static_cast<float>(Dip(4));
                             const float row_h = static_cast<float>(Dip(28));
@@ -3308,13 +3544,20 @@ struct DCompViewportRunner {
                             }
                         }
                     }
-                    if (next_toggle_hover != hovered_tree_toggle || next_row_hover != hovered_tree_row) {
+                    if (next_toggle_hover != hovered_tree_toggle || next_visibility_hover != hovered_tree_visibility ||
+                        next_row_hover != hovered_tree_row) {
                         hovered_tree_toggle = next_toggle_hover;
+                        hovered_tree_visibility = next_visibility_hover;
                         hovered_tree_row = next_row_hover;
                         dirty = true;
                     }
-                    if (in_tree_panel || in_collapsed_pill) {
-                        SendCursorIfChanged((next_toggle_hover || next_row_hover >= 0) ? PULSE_VIEWPORT_CURSOR_HAND : PULSE_VIEWPORT_CURSOR_ARROW);
+                    if (hovered_projection != in_projection) {
+                        hovered_projection = in_projection;
+                        dirty = true;
+                    }
+                    if (in_tree_panel || in_collapsed_pill || in_projection) {
+                        SendCursorIfChanged((next_toggle_hover || next_visibility_hover || next_row_hover >= 0 || in_projection) ?
+                            PULSE_VIEWPORT_CURSOR_HAND : PULSE_VIEWPORT_CURSOR_ARROW);
                         if (nav_hovered_face >= 0) { nav_hovered_face = -1; dirty = true; }
                     } else {
                         int cx = 0, cy = 0, csize = 0;
@@ -3333,7 +3576,7 @@ struct DCompViewportRunner {
                 break;
             }
             case PULSE_VIEWPORT_POINTER_WHEEL:
-                if (has_mesh && ev.wheel_delta != 0) {
+                if (has_mesh && ev.wheel_delta != 0 && !in_projection) {
                     if (in_tree_panel) {
                         const float steps = static_cast<float>(ev.wheel_delta) / 120.0f;
                         tree_scroll_y -= steps * static_cast<float>(Dip(28)) * 2.5f;
@@ -3347,19 +3590,20 @@ struct DCompViewportRunner {
                 }
                 break;
             case PULSE_VIEWPORT_POINTER_LEAVE:
-                if (!dragging_orbit && !dragging_pan) {
+                if (drag.button == 0) {
                     SendCursorIfChanged(PULSE_VIEWPORT_CURSOR_ARROW);
-                    if (nav_hovered_face >= 0 || hovered_tree_row >= 0 || hovered_tree_toggle) {
+                    if (nav_hovered_face >= 0 || hovered_tree_row >= 0 || hovered_tree_toggle || hovered_tree_visibility || hovered_projection) {
                         nav_hovered_face = -1;
                         hovered_tree_row = -1;
                         hovered_tree_toggle = false;
+                        hovered_tree_visibility = false;
+                        hovered_projection = false;
                         dirty = true;
                     }
                 }
                 break;
             case PULSE_VIEWPORT_POINTER_CANCEL:
-                dragging_orbit = false;
-                dragging_pan = false;
+                drag = {};
                 SendCursorIfChanged(PULSE_VIEWPORT_CURSOR_ARROW);
                 break;
             default:
@@ -3410,17 +3654,21 @@ struct DCompViewportRunner {
             }
             return changed;
         }
-        if (wp == 'T') {
-            if (!ui_tree_nodes.empty()) {
+        const bool shift = (ev.modifiers & PULSE_VIEWPORT_MOD_SHIFT) != 0;
+        if (wp == 'T' && shift && !ev.repeat) {
+            if (!ui_tree_nodes.empty() && TreeFits()) {
                 show_tree = !show_tree;
                 hovered_tree_row = -1;
                 hovered_tree_toggle = false;
+                hovered_tree_visibility = false;
                 return true;
             }
             return false;
         }
-        if (wp == 'P') {
-            ortho_mode = !ortho_mode;
+        if (wp == 'H' && !ev.repeat) {
+            const bool changed = shift ? visibility.ToggleAll(d3d.parts, ui_tree_nodes)
+                                       : visibility.HideSelection(selected_parts, d3d.parts, ui_tree_nodes);
+            if (!changed) return false;
             SendFooter();
             return true;
         }
@@ -3521,7 +3769,7 @@ int RunDirectCompositionViewport(
     std::string error;
     if (!CreateDevice(runner.d3d.device, runner.d3d.ctx, error) ||
         !InitPipelineStates(runner.d3d, error)) {
-        runner.SendStatus(0, PULSE_VIEWPORT_FAILED, error);
+        runner.SendStatus(std::nullopt, PULSE_VIEWPORT_FAILED, error);
         return 10;
     }
 
@@ -3531,13 +3779,13 @@ int RunDirectCompositionViewport(
     if (FAILED(runner.d3d.device.As(&dxgi_device)) ||
         FAILED(dxgi_device->GetAdapter(&adapter)) ||
         FAILED(adapter->GetParent(IID_PPV_ARGS(&media_factory)))) {
-        runner.SendStatus(0, PULSE_VIEWPORT_FAILED, "DXGI media factory unavailable.");
+        runner.SendStatus(std::nullopt, PULSE_VIEWPORT_FAILED, "DXGI media factory unavailable.");
         return 11;
     }
 
     if (FAILED(DCompositionCreateSurfaceHandle(COMPOSITIONOBJECT_ALL_ACCESS, nullptr, &runner.dcomp_surface)) ||
         !runner.dcomp_surface) {
-        runner.SendStatus(0, PULSE_VIEWPORT_FAILED, "DCompositionCreateSurfaceHandle failed.");
+        runner.SendStatus(std::nullopt, PULSE_VIEWPORT_FAILED, "DCompositionCreateSurfaceHandle failed.");
         return 12;
     }
 
@@ -3554,19 +3802,18 @@ int RunDirectCompositionViewport(
 
     if (FAILED(media_factory->CreateSwapChainForCompositionSurfaceHandle(
             runner.d3d.device.Get(), runner.dcomp_surface, &sc_desc, nullptr, &runner.swap_chain))) {
-        runner.SendStatus(0, PULSE_VIEWPORT_FAILED, "CreateSwapChainForCompositionSurfaceHandle failed.");
+        runner.SendStatus(std::nullopt, PULSE_VIEWPORT_FAILED, "CreateSwapChainForCompositionSurfaceHandle failed.");
         return 13;
     }
 
     QueryBestMsaa(runner.d3d.device.Get(), DXGI_FORMAT_B8G8R8A8_UNORM, runner.msaa_count, runner.msaa_quality);
     InitNavCube(runner.d3d.device.Get(), runner.nav_cube);
     runner.InitD2D();
-    if (!runner.RecreateTargets(runner.vp_width, runner.vp_height)) {
-        runner.SendStatus(0, PULSE_VIEWPORT_FAILED, "Failed to allocate D3D11 viewport targets.");
+    if (!runner.RecreateTargets(runner.vp_width, runner.vp_height) || !runner.RenderFrame(false)) {
+        runner.SendStatus(std::nullopt, PULSE_VIEWPORT_FAILED, "Failed to initialize D3D11 viewport targets.");
         return 14;
     }
 
-    runner.RenderFrame(false);
     VpSurfacePayload surf{
         static_cast<uint64_t>(reinterpret_cast<uintptr_t>(runner.dcomp_surface)),
         runner.vp_width, runner.vp_height
@@ -3578,24 +3825,27 @@ int RunDirectCompositionViewport(
     // Background loader thread: loads CAD files off the render thread and discards stale generations.
     std::thread load_thread([&]() {
         for (;;) {
-            uint64_t gen = 0;
-            std::filesystem::path path;
+            LoadJob job;
             {
                 std::unique_lock lock(runner.load_mutex);
                 runner.load_cv.wait(lock, [&]() {
-                    return runner.stop_requested.load(std::memory_order_acquire) || runner.has_load_job;
+                    return runner.stop_requested.load(std::memory_order_acquire) || runner.load_job.has_value();
                 });
                 if (runner.stop_requested.load(std::memory_order_acquire)) break;
-                gen = runner.load_job_gen;
-                path = std::move(runner.load_job_path);
-                runner.has_load_job = false;
+                job = std::move(*runner.load_job);
+                runner.load_job.reset();
             }
-            if (gen != runner.latest_generation.load(std::memory_order_acquire)) continue;
+            if (job.request_id != runner.load_request_id.load(std::memory_order_acquire)) continue;
 
             LoadedMeshResult res{};
-            res.generation = gen;
-            res.status = loader(path, res.mesh, res.error);
-            if (gen != runner.latest_generation.load(std::memory_order_acquire)) continue;
+            res.generation = job.generation;
+            res.request_id = job.request_id;
+            try {
+                res.status = loader(job.path, res.mesh, res.error);
+            } catch (const std::exception& ex) {
+                res.error = ex.what();
+            }
+            if (job.request_id != runner.load_request_id.load(std::memory_order_acquire)) continue;
 
             {
                 std::lock_guard lock(runner.queue_mutex);
@@ -3607,7 +3857,7 @@ int RunDirectCompositionViewport(
 
     // Background pipe reader thread: coalesces high-frequency pointer moves & resizes.
     std::thread read_thread([&]() {
-        for (;;) {
+        while (!runner.stop_requested.load(std::memory_order_acquire)) {
             VpPipeHeader hdr{};
             if (!ReadExactPipe(pipe_in, &hdr, sizeof(hdr))) break;
             if (hdr.magic != kVpPipeMagic || hdr.payload_bytes > kVpMaxPayloadBytes) break;
@@ -3620,15 +3870,6 @@ int RunDirectCompositionViewport(
             }
 
             if (msg.kind == VpMsgKind::Shutdown) break;
-            if (msg.kind == VpMsgKind::CancelLoad && msg.payload.size() >= sizeof(VpCancelLoadPayload)) {
-                VpCancelLoadPayload p{};
-                std::memcpy(&p, msg.payload.data(), sizeof(p));
-                uint64_t cur = runner.latest_generation.load(std::memory_order_acquire);
-                if (cur == p.generation) {
-                    runner.latest_generation.compare_exchange_strong(cur, cur + 1u);
-                }
-                continue;
-            }
 
             {
                 std::lock_guard lock(runner.queue_mutex);
@@ -3656,9 +3897,7 @@ int RunDirectCompositionViewport(
             }
             runner.queue_cv.notify_one();
         }
-        runner.stop_requested.store(true, std::memory_order_release);
-        runner.load_cv.notify_all();
-        runner.queue_cv.notify_all();
+        runner.RequestStop();
     });
 
     // Main render loop.
@@ -3697,15 +3936,31 @@ int RunDirectCompositionViewport(
                     std::memcpy(&hdr, msg.payload.data(), sizeof(hdr));
                     if (msg.payload.size() < sizeof(hdr) + hdr.path_utf8_bytes) break;
                     std::string utf8(reinterpret_cast<const char*>(msg.payload.data() + sizeof(hdr)), hdr.path_utf8_bytes);
-                    runner.latest_generation.store(hdr.generation, std::memory_order_release);
+                    runner.active_generation = hdr.generation;
+                    const uint64_t request_id = ++runner.load_request_id;
+                    runner.ClearScene();
                     runner.SendStatus(hdr.generation, PULSE_VIEWPORT_LOADING, "正在加载 3D 模型...");
                     {
                         std::lock_guard lock(runner.load_mutex);
-                        runner.load_job_gen = hdr.generation;
-                        runner.load_job_path = std::filesystem::path(Utf8ToWideStr(utf8));
-                        runner.has_load_job = true;
+                        runner.load_job = LoadJob{hdr.generation, request_id, Utf8ToWideStr(utf8)};
                     }
                     runner.load_cv.notify_one();
+                    dirty = true;
+                    break;
+                }
+                case VpMsgKind::CancelLoad: {
+                    if (msg.payload.size() < sizeof(VpCancelLoadPayload)) break;
+                    VpCancelLoadPayload p{};
+                    std::memcpy(&p, msg.payload.data(), sizeof(p));
+                    if (runner.active_generation != p.generation) break;
+                    runner.active_generation.reset();
+                    ++runner.load_request_id;
+                    {
+                        std::lock_guard lock(runner.load_mutex);
+                        runner.load_job.reset();
+                    }
+                    runner.ClearScene();
+                    dirty = true;
                     break;
                 }
                 case VpMsgKind::Resize: {
@@ -3720,7 +3975,11 @@ int RunDirectCompositionViewport(
                     const uint32_t nw = (std::clamp)(p.width, 16u, 8192u);
                     const uint32_t nh = (std::clamp)(p.height, 16u, 8192u);
                     if (nw != runner.vp_width || nh != runner.vp_height) {
-                        runner.RecreateTargets(nw, nh);
+                        if (!runner.RecreateTargets(nw, nh)) {
+                            runner.SendStatus(std::nullopt, PULSE_VIEWPORT_FAILED, "Failed to resize D3D11 viewport targets.");
+                            runner.RequestStop();
+                            break;
+                        }
                         runner.ClampTreeScroll();
                     }
                     dirty = true;
@@ -3766,10 +4025,12 @@ int RunDirectCompositionViewport(
                 default:
                     break;
             }
+            if (runner.stop_requested.load(std::memory_order_acquire)) break;
         }
+        if (runner.stop_requested.load(std::memory_order_acquire)) break;
 
         for (auto& loaded : meshes) {
-            if (loaded.generation != runner.latest_generation.load(std::memory_order_acquire)) continue;
+            if (loaded.request_id != runner.load_request_id.load(std::memory_order_acquire)) continue;
             if (loaded.status != WorkerStatus::Ok) {
                 runner.has_mesh = false;
                 runner.selected_parts.clear();
@@ -3792,19 +4053,22 @@ int RunDirectCompositionViewport(
             runner.model_radius = (std::max)(loaded.mesh.bounds.Radius(), 1e-3f);
             runner.wireframe = false;
             runner.show_edges = true;
+            runner.ortho_mode = true;
+            runner.hovered_projection = false;
             runner.explode_factor = 0.0f;
             runner.explode_target = 0.0f;
             runner.animating_explode = false;
             runner.animating_camera = false;
             runner.nav_hovered_face = -1;
+            runner.visibility = {};
             runner.selected_parts.assign(runner.d3d.parts.size(), 0);
             runner.selected_part_index = -1;
             runner.BuildUiTreeFromMesh();
             runner.camera.FitBounds(runner.bounds, 0.0f);
             runner.SyncEscapeState();
             if (!runner.RenderFrame(false)) {
-                runner.SendStatus(loaded.generation, PULSE_VIEWPORT_FAILED, "GPU device lost.");
-                runner.stop_requested.store(true, std::memory_order_release);
+                runner.SendStatus(std::nullopt, PULSE_VIEWPORT_FAILED, "Failed to present the 3D viewport.");
+                runner.RequestStop();
                 break;
             }
             runner.SendStatus(loaded.generation, PULSE_VIEWPORT_READY, "");
@@ -3818,15 +4082,13 @@ int RunDirectCompositionViewport(
 
         if (dirty && runner.visible) {
             if (!runner.RenderFrame(!immediate_present)) {
-                runner.SendStatus(runner.latest_generation.load(std::memory_order_acquire),
-                    PULSE_VIEWPORT_FAILED, "GPU device lost.");
+                runner.SendStatus(std::nullopt, PULSE_VIEWPORT_FAILED, "Failed to present the 3D viewport.");
                 break;
             }
         }
     }
 
-    runner.stop_requested.store(true, std::memory_order_release);
-    runner.load_cv.notify_all();
+    runner.RequestStop();
     if (load_thread.joinable()) load_thread.join();
     if (read_thread.joinable()) {
         CancelSynchronousIo(read_thread.native_handle());
